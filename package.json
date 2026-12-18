@@ -1,0 +1,12 @@
+{
+  "name": "flowstate-mailbox-cf",
+  "private": true,
+  "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "DB": { "description": "Stores proposals, the inventory snapshot and sign-ins. Created for you." },
+      "OWNER_CODE": { "description": "A passphrase of 12+ characters. You type it once on your phone and once per AI app." }
+    }
+  },
+  "devDependencies": { "wrangler": "4.152.0" }
+}

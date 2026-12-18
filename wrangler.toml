@@ -1,0 +1,8 @@
+name = "flowstate-mailbox-cf"
+main = "worker.js"
+compatibility_date = "2026-10-01"
+
+# No database_id: Cloudflare creates the database on first deploy (Deploy button or `wrangler deploy`).
+[[d1_databases]]
+binding = "DB"
+database_name = "flowstate-mailbox"
