@@ -7,7 +7,8 @@
 // - /mcp: an MCP server (Streamable HTTP, JSON responses) that Claude and ChatGPT connect to.
 //   Every call needs an OAuth access token issued by this Worker (DCR, PKCE S256, owner code).
 // - Tools: read the coffee inventory the phone last uploaded, propose a brew to log, propose a
-//   new bag of beans, check what happened to a proposal.
+//   new bag of beans, check what happened to a proposal, suggest one change to a cup from how it
+//   tasted, and keep the dial-in plan for a bag (plans live here, not in the app).
 // - /app: a small JSON API for the Flow State phone app, locked by a device token from pairing.
 //
 // What it never does
@@ -18,7 +19,7 @@
 // Setup (Cloudflare): bind a D1 database as DB and add the secret OWNER_CODE (12+ characters).
 // Proposals older than 30 days are deleted. The inventory snapshot is replaced on each upload.
 
-const VERSION = "flowstate-mailbox-1.1.0";
+const VERSION = "flowstate-mailbox-1.2.0";
 const PROTOCOL_VERSIONS = [
   "2025-11-25",
   "2025-06-18",
@@ -35,6 +36,10 @@ const MAX_FAILED_CODES = 5; // wrong owner codes per address per 15 minutes
 const MAX_CLIENTS = 50;
 const MAX_CONTEXT_BYTES = 1_500_000;
 const MAX_PROPOSALS_PER_HOUR = 60;
+const PLAN_RETENTION_MS = 180 * DAY_MS;
+const PLAN_GRACE_MS = DAY_MS / 2; // a cup brewed earlier the same day still counts for a new plan
+const SAME_TEMPERATURE_C = 0.5; // settings this close count as the same (scales and kettles wobble)
+const SAME_RATIO = 0.25;
 const LINK_CHUNK = 400; // Beanconqueror's handoff decoder accepts at most 400 characters per chunk
 const SCOPE = "flowstate";
 const NAME = "Flow State mailbox";
@@ -46,7 +51,10 @@ const SERVER_INSTRUCTIONS = `Flow State mailbox for the owner's Flow State coffe
 - When the user describes a brew they made ("18 g of X, 93 C, 45 s bloom, 3 pours..."), call propose_brew. Use names exactly as they appear in get_coffee_context when they match. Ask only if the dose, water or method is truly unclear.
 - When the user shows or describes a new bag and wants a recipe: read the bag (look up the roaster's page if you can), call get_coffee_context for their gear and water, and search_brews for similar coffees (same roaster, origin or process) to learn from their history. Recommend an exact recipe for their own grinder and brewer: dose, ratio, temperature, grind setting, bloom, pour structure and target time.
 - Then offer to save it: propose_bean with what the bag and roaster say (don't invent details) plus the recipe, which is kept in the bean's note.
-- Nothing is saved until the user confirms in Flow State. Tell the user it's waiting in the app, and give them the link from the reply too: tapping it on their phone opens the same import.
+- When the user says how a cup tasted and wants it better ("sour and thin", "bitter finish"), call fix_cup. If that cup isn't logged in the app yet, pass its settings in cup. Tell them the ONE change and what stays the same, and mention what last_change shows about the change before it. Turn "finer" or "coarser" into a real setting for their grinder. Put their taste words in the brew's note when you log it, so the next cup can be compared.
+- To dial in a new bag, plan 3 or 4 brews that change one setting at a time and save them with plan_dial_in; ask first which brewer and grinder if unclear. The first brew is your best starting recipe. After each cup get a rating and taste, log it with propose_brew using the exact settings, and call check_dial_in for progress, the next brew and the leader. If a taste shows the rest of the plan is wrong, save a revised full plan; keep the brews already made in it.
+- A brew logged with propose_brew only shows up in fix_cup, search_brews and check_dial_in after the user saves it in Flow State.
+- Brews and beans: nothing is saved until the user confirms in Flow State. Tell the user it's waiting in the app, and give them the link from the reply too: tapping it on their phone opens the same import.
 - For recommendations, separate what their own brew history shows from general guidance, and say how confident you are.`;
 
 const NUM = (min, max, description) => ({
@@ -153,6 +161,31 @@ const WRITE_HINTS = {
   destructiveHint: false,
   idempotentHint: true,
   openWorldHint: false,
+};
+
+const SETTINGS = {
+  grind_size: {
+    type: "string",
+    minLength: 1,
+    maxLength: 100,
+    description: "Setting on that grinder",
+  },
+  temperature_c: NUM(1, 100, "Water temperature in Celsius"),
+  dose_g: NUM(1, 200, "Coffee dose in grams"),
+  water_ml: NUM(1, 100000, "Total brew water in ml (grams)"),
+};
+
+const DAY_PATTERN = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$";
+
+const TASTES = {
+  // extraction: 1 = needs more, -1 = needs less. strength: 1 = needs stronger, -1 = needs weaker.
+  sour: { extraction: 1 },
+  salty: { extraction: 1 },
+  bitter: { extraction: -1 },
+  dry: { extraction: -1 },
+  thin: { strength: 1 },
+  strong: { strength: -1 },
+  flat: { extraction: 1 },
 };
 
 const TOOLS = [
@@ -306,6 +339,111 @@ const TOOLS = [
     annotations: { readOnlyHint: true },
   },
   {
+    name: "fix_cup",
+    title: "Fix a cup from how it tasted",
+    description:
+      "For filter coffee: turns how a cup tasted into ONE setting to change next (grind, temperature or ratio), and compares the cup with the one before it on the same bean, brewer and grinder. Uses the latest matching logged brew unless cup is given. Read-only.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["taste"],
+      properties: {
+        taste: {
+          type: "array",
+          minItems: 1,
+          maxItems: 4,
+          items: { type: "string", enum: Object.keys(TASTES) },
+          description:
+            "What was wrong, closest words: sour (sharp, grassy), salty, bitter (harsh, ashy), dry (astringent, rough finish), thin (weak, watery), strong (heavy, intense), flat (dull, muted)",
+        },
+        bean: TEXT(200, "Bean name contains this text"),
+        method: TEXT(200, "Brewer / method name contains this text"),
+        grinder: TEXT(200, "Grinder name contains this text"),
+        cup: {
+          type: "object",
+          additionalProperties: false,
+          description:
+            "The cup's own settings, only when it isn't saved in the app yet. Then also give bean, method and grinder.",
+          properties: {
+            ...SETTINGS,
+            rating: NUM(0, 10, "Owner's rating, only if they gave one"),
+          },
+        },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "plan_dial_in",
+    title: "Save a dial-in plan for a bag",
+    description:
+      "Saves a plan of 3 or 4 brews for one bag, each changing exactly one setting (grind, temperature or ratio) from an earlier brew in the plan. Kept in the mailbox so later chats can follow it; the app's data isn't changed. Saving again for the same bean revises its plan.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["bean", "method", "grinder", "brews"],
+      properties: {
+        bean: {
+          type: "string",
+          minLength: 1,
+          maxLength: 200,
+          description: "Bean name exactly as in get_coffee_context",
+        },
+        method: {
+          type: "string",
+          minLength: 1,
+          maxLength: 200,
+          description: "Brewer name exactly as in get_coffee_context",
+        },
+        grinder: {
+          type: "string",
+          minLength: 1,
+          maxLength: 200,
+          description: "Grinder name exactly as in get_coffee_context",
+        },
+        count_from: {
+          type: "string",
+          pattern: DAY_PATTERN,
+          description:
+            "Count brews from this date (YYYY-MM-DD). Set it to today when starting over on a new bag with the same name; leave it out otherwise.",
+        },
+        brews: {
+          type: "array",
+          minItems: 3,
+          maxItems: 4,
+          description: "The planned brews in order, best starting recipe first",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: Object.keys(SETTINGS),
+            properties: {
+              ...SETTINGS,
+              why: TEXT(500, "What this brew tests, in a sentence"),
+            },
+          },
+        },
+      },
+    },
+    annotations: WRITE_HINTS,
+  },
+  {
+    name: "check_dial_in",
+    title: "Check a dial-in plan",
+    description:
+      "Shows a bag's dial-in plan next to the brews logged for it: what is done, what to brew next, and which brew is winning by the owner's ratings. Read-only.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        bean: TEXT(
+          200,
+          "Bean name contains this text. Without it, the most recently saved plan.",
+        ),
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: "get_proposal_status",
     title: "Check a proposal",
     description: "Shows whether the owner has applied or dismissed a proposal.",
@@ -369,6 +507,7 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS failures (who TEXT NOT NULL, at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, idem_key TEXT UNIQUE NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL, client TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER)",
   "CREATE TABLE IF NOT EXISTS context (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS dial_ins (id INTEGER PRIMARY KEY AUTOINCREMENT, bean TEXT NOT NULL, plan TEXT NOT NULL, count_from INTEGER NOT NULL, created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, client TEXT, created_at INTEGER NOT NULL)",
 ];
 
@@ -383,6 +522,9 @@ async function cleanup(env) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM proposals WHERE created_at < ?1").bind(
       now - RETENTION_MS,
+    ),
+    env.DB.prepare("DELETE FROM dial_ins WHERE created_at < ?1").bind(
+      now - PLAN_RETENTION_MS,
     ),
     env.DB.prepare("DELETE FROM auth_codes WHERE expires_at < ?1").bind(now),
     env.DB.prepare("DELETE FROM tokens WHERE expires_at < ?1").bind(now),
@@ -1100,6 +1242,142 @@ const TOOL_HANDLERS = {
     };
   },
 
+  async fix_cup(args, ctx) {
+    if (args.cup && !args.bean)
+      throw new ToolProblem(
+        "Give bean along with cup, so it can be compared with earlier cups of that coffee.",
+      );
+    const { brews, uploaded_at, rating_scale } = await loadBrews(ctx);
+    const matching = brews.filter(
+      (b) =>
+        contains(b.bean, args.bean) &&
+        contains(b.method, args.method) &&
+        contains(b.grinder, args.grinder),
+    );
+    const latest = matching[0];
+    if (!latest && !args.cup)
+      throw new ToolProblem(
+        "No logged brew matches. Check the names with get_coffee_context, or pass the cup's settings in cup.",
+      );
+    // With cup, the logged brews are only there to compare against.
+    const cup = args.cup
+      ? {
+          bean: latest ? latest.bean : args.bean,
+          method: latest ? latest.method : args.method,
+          grinder: latest ? latest.grinder : args.grinder,
+          ...args.cup,
+        }
+      : latest;
+    const before = brews.find(
+      (b) =>
+        b !== cup &&
+        brewTime(b) <= (args.cup ? Infinity : brewTime(cup)) &&
+        sameName(b.bean, cup.bean) &&
+        sameName(b.method, cup.method) &&
+        sameName(b.grinder, cup.grinder),
+    );
+    const last = before ? compareBrews(before, cup) : null;
+    return {
+      uploaded_at,
+      rating_scale,
+      cup: { source: args.cup ? "from the chat" : "logged brew", ...cup },
+      change_next: nextChange(args.taste, cup, last),
+      last_change: last,
+      previous_brew: before || null,
+      note: "General brewing guidance applied to this cup, not proof. Check that cup is the one the owner means. Grind numbers usually go up for coarser; confirm for this grinder. If last_change got worse, going back to previous_brew is also a fair next step.",
+    };
+  },
+
+  async plan_dial_in(args, ctx) {
+    const problems = planProblems(args.brews);
+    if (problems.length) throw new ToolProblem(formatProblems(problems));
+    const bean = args.bean.trim();
+    const now = Date.now();
+    const old = await ctx.env.DB.prepare(
+      "SELECT * FROM dial_ins WHERE lower(bean) = lower(?1) ORDER BY id DESC LIMIT 1",
+    )
+      .bind(bean)
+      .first();
+    let countFrom = now - PLAN_GRACE_MS;
+    if (args.count_from) {
+      countFrom = Date.parse(args.count_from + "T00:00:00Z");
+      if (Number.isNaN(countFrom))
+        throw new ToolProblem("Not saved. count_from isn't a real date.");
+    } else if (old) countFrom = old.count_from;
+    const plan = {
+      method: args.method.trim(),
+      grinder: args.grinder.trim(),
+      brews: args.brews,
+    };
+    // Revisions are added, never overwritten; the newest one counts.
+    await ctx.env.DB.prepare(
+      "INSERT INTO dial_ins (bean, plan, count_from, created_at) VALUES (?1, ?2, ?3, ?4)",
+    )
+      .bind(bean, JSON.stringify(plan), countFrom, now)
+      .run();
+    return {
+      saved: true,
+      revised: Boolean(old),
+      bean,
+      ...plan,
+      brews: describePlan(plan.brews),
+      counts_brews_from: new Date(countFrom).toISOString(),
+      next: "Saved in the mailbox, nothing to confirm in the app. After each cup, log it with propose_brew, then call check_dial_in.",
+    };
+  },
+
+  async check_dial_in(args, ctx) {
+    const { results } = await ctx.env.DB.prepare(
+      "SELECT * FROM dial_ins ORDER BY id DESC",
+    ).all();
+    const row = results.find((x) => contains(x.bean, args.bean));
+    if (!row)
+      throw new ToolProblem(
+        "No dial-in plan saved for that. Make one with plan_dial_in.",
+      );
+    const plan = JSON.parse(row.plan);
+    const { brews, uploaded_at, rating_scale } = await loadBrews(ctx);
+    const steps = describePlan(plan.brews).map((s) => ({ ...s, logged: [] }));
+    const unmatched = [];
+    const since = brews
+      .filter(
+        (b) => sameName(b.bean, row.bean) && brewTime(b) >= row.count_from,
+      )
+      .reverse();
+    for (const b of since) {
+      const fits =
+        maybeSame(b.method, plan.method) && maybeSame(b.grinder, plan.grinder)
+          ? steps.filter((s) => settingChanges(s, b).length === 0)
+          : [];
+      if (fits.length === 1) fits[0].logged.push(b);
+      else
+        unmatched.push({
+          ...b,
+          reason: fits.length
+            ? `Missing settings: could be planned brew ${fits.map((s) => s.brew).join(" or ")}.`
+            : "Settings, brewer or grinder differ from every planned brew.",
+        });
+    }
+    for (const s of steps) {
+      const rated = s.logged.filter(isRated);
+      s.average_rating = rated.length ? average(rated) : null;
+    }
+    const next = steps.find((s) => !s.logged.length) || null;
+    return {
+      uploaded_at,
+      rating_scale,
+      bean: row.bean,
+      method: plan.method,
+      grinder: plan.grinder,
+      finished: !next,
+      next_brew: next,
+      winner: pickWinner(steps),
+      brews: steps,
+      other_brews_of_this_bean: unmatched,
+      note: "One cup per setting is weak evidence: treat a narrow lead as a tie and suggest repeating the top two.",
+    };
+  },
+
   async get_proposal_status(args, ctx) {
     const row = await ctx.env.DB.prepare(
       "SELECT * FROM proposals WHERE id = ?1",
@@ -1122,6 +1400,279 @@ const TOOL_HANDLERS = {
     };
   },
 };
+
+// ---------------------------------------------------------------- taste fixes and dial-in
+
+async function loadBrews(ctx) {
+  const row = await ctx.env.DB.prepare(
+    "SELECT body, updated_at FROM context WHERE id = 1",
+  ).first();
+  if (!row)
+    throw new ToolProblem(
+      "Flow State hasn't uploaded its brews yet. Ask the owner to open Flow State > AI mailbox and pair the phone.",
+    );
+  const body = JSON.parse(row.body);
+  return {
+    uploaded_at: new Date(row.updated_at).toISOString(),
+    rating_scale: body.rating_scale,
+    brews: (Array.isArray(body.brews) ? [...body.brews] : []).sort(
+      (a, b) => brewTime(b) - brewTime(a),
+    ),
+  };
+}
+
+const brewTime = (b) => Date.parse(b.date || "") || 0;
+const plainName = (v) =>
+  String(v ?? "")
+    .trim()
+    .toLowerCase();
+const contains = (v, needle) =>
+  !needle || plainName(v).includes(plainName(needle));
+const sameName = (a, b) => plainName(a) === plainName(b);
+const maybeSame = (a, b) => !a || !b || sameName(a, b);
+const isRated = (b) => typeof b.rating === "number" && b.rating > 0;
+const average = (rated) =>
+  Math.round((rated.reduce((s, b) => s + b.rating, 0) / rated.length) * 10) /
+  10;
+const ratioOf = (b) =>
+  b.dose_g > 0 && b.water_ml > 0 ? b.water_ml / b.dose_g : undefined;
+const roundRatio = (r) => Math.round(r * 10) / 10;
+
+function sameGrind(a, b) {
+  const x = Number(a);
+  const y = Number(b);
+  return Number.isNaN(x) || Number.isNaN(y) ? sameName(a, b) : x === y;
+}
+
+// Which of grind, temperature and ratio differ. A setting missing on either side is left out.
+function settingChanges(from, to) {
+  const changes = [];
+  if (
+    from.grind_size &&
+    to.grind_size &&
+    !sameGrind(from.grind_size, to.grind_size)
+  )
+    changes.push({
+      setting: "grind",
+      from: from.grind_size,
+      to: to.grind_size,
+    });
+  if (
+    from.temperature_c &&
+    to.temperature_c &&
+    Math.abs(from.temperature_c - to.temperature_c) > SAME_TEMPERATURE_C
+  )
+    changes.push({
+      setting: "temperature",
+      from: from.temperature_c,
+      to: to.temperature_c,
+    });
+  const a = ratioOf(from);
+  const b = ratioOf(to);
+  if (a && b && Math.abs(a - b) > SAME_RATIO)
+    changes.push({ setting: "ratio", from: roundRatio(a), to: roundRatio(b) });
+  return changes;
+}
+
+function compareBrews(before, cup) {
+  const changed = settingChanges(before, cup);
+  const missing = ["grind_size", "temperature_c", "dose_g", "water_ml"].filter(
+    (k) => !before[k] || !cup[k],
+  );
+  const change =
+    isRated(before) && isRated(cup)
+      ? Math.round((cup.rating - before.rating) * 10) / 10
+      : null;
+  return {
+    changed,
+    settings_not_logged: missing,
+    rating_change: change,
+    result:
+      change === null
+        ? "unknown (not both rated)"
+        : change > 0
+          ? "better"
+          : change < 0
+            ? "worse"
+            : "same",
+    clear_test: changed.length === 1 && missing.length === 0,
+  };
+}
+
+// Effects follow the usual extraction and strength model: finer, hotter or more water extracts more;
+// less water per gram makes a stronger cup.
+function nextChange(taste, cup, last) {
+  const needs = (key) =>
+    new Set(taste.map((t) => TASTES[t][key]).filter(Boolean));
+  const extraction = needs("extraction");
+  const strength = needs("strength");
+  if (strength.size > 1)
+    throw new ToolProblem(
+      "A cup can't be both thin and strong. Ask the owner which one fits.",
+    );
+  const s = [...strength][0] || 0;
+  let options;
+  let why;
+  if (extraction.size > 1) {
+    options = ["coarser"];
+    why =
+      "Under- and over-extracted tastes together usually mean uneven extraction. A little coarser evens out the flow; pour gently and level the bed too.";
+  } else if (extraction.has(1)) {
+    options = s < 0 ? ["more water", "finer", "hotter"] : ["finer", "hotter"];
+    why =
+      s < 0
+        ? "Under-extracted and strong: more water extracts more and lightens the cup."
+        : "Tastes under-extracted: it needs to give up more from the grounds.";
+  } else if (extraction.has(-1)) {
+    options =
+      s > 0 ? ["less water", "coarser", "cooler"] : ["coarser", "cooler"];
+    why =
+      s > 0
+        ? "Over-extracted and thin: less water extracts less and makes the cup stronger."
+        : "Tastes over-extracted: it needs to give up less from the grounds.";
+  } else {
+    options = s > 0 ? ["less water", "finer"] : ["more water", "coarser"];
+    why =
+      s > 0
+        ? "Weak without being sour or bitter: use less water for the same dose."
+        : "Too strong without being sour or bitter: use more water for the same dose.";
+  }
+  const t = cup.temperature_c;
+  options = options.filter(
+    (o) => !(o === "hotter" && t >= 97) && !(o === "cooler" && t && t <= 82),
+  );
+  // Don't push further in a direction the owner just rated worse.
+  const failed = last && last.clear_test && last.result === "worse";
+  const isRepeat = (o) => {
+    const c = last.changed[0];
+    if (c.setting !== settingOf(o)) return false;
+    const up = Number(c.to) > Number(c.from);
+    return ["coarser", "hotter", "more water"].includes(o) ? up : !up;
+  };
+  const tried = failed ? options.find(isRepeat) : undefined;
+  if (tried) options = options.filter((o) => o !== tried);
+  if (!options.length)
+    return {
+      setting: null,
+      why: `${why} But "${tried}" was just tried and rated worse, so go back to previous_brew and repeat it first.`,
+      confidence: "low",
+    };
+  const pick = options[0];
+  const setting = settingOf(pick);
+  const out = {
+    setting,
+    direction: pick,
+    ...targetFor(pick, cup),
+    keep_the_same: ["dose", "grind", "temperature", "ratio", "pours"].filter(
+      (k) => k !== setting,
+    ),
+    why,
+    if_that_fails: options[1] || null,
+    confidence:
+      extraction.size > 1 || (taste.length === 1 && taste[0] === "flat")
+        ? "low"
+        : "medium",
+  };
+  if (tried) out.skipped = `"${tried}" was the last change and rated worse.`;
+  if (taste.includes("flat"))
+    out.also_check =
+      "Flat cups can also come from old beans or very soft or hard water, which no setting fixes.";
+  return out;
+}
+
+function settingOf(direction) {
+  if (direction === "finer" || direction === "coarser") return "grind";
+  if (direction === "hotter" || direction === "cooler") return "temperature";
+  return "ratio";
+}
+
+function targetFor(direction, cup) {
+  if (settingOf(direction) === "grind")
+    return {
+      from: cup.grind_size || null,
+      to: `one small step ${direction} on this grinder`,
+    };
+  if (settingOf(direction) === "temperature") {
+    const t = cup.temperature_c;
+    if (!t) return { from: null, to: `2 °C ${direction}` };
+    return {
+      from: t,
+      to: direction === "hotter" ? Math.min(t + 2, 98) : t - 2,
+    };
+  }
+  const ratio = ratioOf(cup);
+  if (!ratio)
+    return {
+      from: null,
+      to: `about 1 g of water per gram of coffee ${direction === "more water" ? "more" : "less"}`,
+    };
+  const to = ratio + (direction === "more water" ? 1 : -1);
+  return {
+    from: `1:${roundRatio(ratio)}`,
+    to: `1:${roundRatio(to)}`,
+    water_ml: Math.round(to * cup.dose_g),
+  };
+}
+
+function planProblems(brews) {
+  const problems = [];
+  brews.forEach((b, i) => {
+    if (i === 0) return;
+    const diffs = brews.slice(0, i).map((x) => settingChanges(x, b));
+    if (diffs.some((d) => d.length === 0))
+      problems.push(
+        `brews[${i}]: too close to an earlier brew to tell apart. Change temperature by at least 1 °C or the ratio by at least 0.5, or change the grind.`,
+      );
+    else if (!diffs.some((d) => d.length === 1))
+      problems.push(
+        `brews[${i}]: changes more than one setting from every earlier brew. Change only grind, temperature or ratio.`,
+      );
+    if (b.dose_g !== brews[0].dose_g)
+      problems.push(
+        `brews[${i}].dose_g: keep the dose at ${brews[0].dose_g} g and change water_ml to change the ratio.`,
+      );
+  });
+  return problems;
+}
+
+function describePlan(brews) {
+  return brews.map((b, i) => {
+    const out = { brew: i + 1, ...b, ratio: `1:${roundRatio(ratioOf(b))}` };
+    if (i > 0) {
+      const j = brews
+        .slice(0, i)
+        .findIndex((x) => settingChanges(x, b).length === 1);
+      out.changes = {
+        ...settingChanges(brews[j], b)[0],
+        compared_with_brew: j + 1,
+      };
+    }
+    return out;
+  });
+}
+
+function pickWinner(steps) {
+  const rated = steps.filter((s) => s.average_rating !== null);
+  if (rated.length < 2)
+    return {
+      status: "not enough ratings",
+      detail: "Needs ratings on at least two different planned brews.",
+    };
+  const top = Math.max(...rated.map((s) => s.average_rating));
+  const best = rated.filter((s) => s.average_rating === top);
+  const status =
+    best.length > 1
+      ? "tie"
+      : rated.length === steps.length
+        ? "winner"
+        : "leading so far";
+  return {
+    status,
+    brews: best.map((s) => s.brew),
+    average_rating: top,
+    rated_brews: rated.length,
+  };
+}
 
 async function saveProposal(ctx, kind, idemKey, summary, envelope) {
   const existing = await ctx.env.DB.prepare(
@@ -1482,6 +2033,8 @@ function validate(schema, value, path) {
   }
   if (type === "array") {
     if (!Array.isArray(value)) return [`${at}: expected a list.`];
+    if (schema.minItems !== undefined && value.length < schema.minItems)
+      problems.push(`${at}: at least ${schema.minItems} items.`);
     if (schema.maxItems !== undefined && value.length > schema.maxItems)
       problems.push(`${at}: at most ${schema.maxItems} items.`);
     value

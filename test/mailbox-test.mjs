@@ -56,9 +56,9 @@ const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabiliti
 check(init.body.result && init.body.result.serverInfo.name === "flowstate-mailbox", "initialize", init.body);
 const list = await rpc("tools/list", {});
 const names = list.body.result.tools.map((t) => t.name).sort();
-check(JSON.stringify(names) === JSON.stringify(["get_coffee_context", "get_proposal_status", "propose_bean", "propose_brew", "search_brews"]), "tools listed", names);
+check(JSON.stringify(names) === JSON.stringify(["check_dial_in", "fix_cup", "get_coffee_context", "get_proposal_status", "plan_dial_in", "propose_bean", "propose_brew", "search_brews"]), "tools listed", names);
 const ann = Object.fromEntries(list.body.result.tools.map((t) => [t.name, t.annotations || {}]));
-check(ann.search_brews.readOnlyHint === true && ann.get_coffee_context.readOnlyHint === true && ann.propose_brew.readOnlyHint === false && ann.propose_bean.destructiveHint === false, "tools carry read/write hints for ChatGPT", ann);
+check(ann.search_brews.readOnlyHint === true && ann.fix_cup.readOnlyHint === true && ann.check_dial_in.readOnlyHint === true && ann.plan_dial_in.readOnlyHint === false && ann.get_coffee_context.readOnlyHint === true && ann.propose_brew.readOnlyHint === false && ann.propose_bean.destructiveHint === false, "tools carry read/write hints for ChatGPT", ann);
 
 // --- context before pairing
 const ctx0 = await call("get_coffee_context", {});
@@ -176,6 +176,81 @@ const st = await call("get_proposal_status", { proposal_id: out.proposal_id.toLo
 check(st.structuredContent && st.structuredContent.status === "applied", "AI sees applied status");
 const inbox2 = await j("/app/inbox", { headers: dev });
 check(inbox2.body.proposals.length === 1, "applied proposal leaves inbox");
+
+// --- fix a cup from how it tastes
+const upload = (brews) => j("/app/context", { method: "PUT", headers: dev, body: JSON.stringify({ ...snapshot, brews }) });
+const at = (hoursAgo) => new Date(Date.now() - hoursAgo * 3600000).toISOString();
+const V60 = { bean: "Test Ethiopia Washed", method: "Test V60", grinder: "Test Grinder SSP MP" };
+const base = { ...V60, grind_size: "5.4", dose_g: 15, water_ml: 250, temperature_c: 94 };
+const fix = async (taste, more = {}) => (await call("fix_cup", { taste, bean: "ethiopia", ...more })).structuredContent;
+await upload([
+  { ...base, date: at(30), rating: 3 },
+  { ...base, date: at(2), grind_size: "5.2", rating: 4 },
+  { ...base, date: at(1), bean: "Other bean", rating: 1 },
+]);
+const sour = await fix(["sour", "thin"]);
+check(sour.cup.grind_size === "5.2" && sour.change_next.setting === "grind" && sour.change_next.direction === "finer" && sour.change_next.keep_the_same.join() === "dose,temperature,ratio,pours", "sour and thin: one change, finer", sour);
+check(sour.last_change.result === "better" && sour.last_change.rating_change === 1 && sour.last_change.clear_test && sour.last_change.changed[0].from === "5.4", "fix_cup compares with the previous cup of the same bean", sour.last_change);
+const bitterThin = await fix(["bitter", "thin"]);
+check(bitterThin.change_next.setting === "ratio" && bitterThin.change_next.to === "1:15.7" && bitterThin.change_next.water_ml === 235, "bitter and thin: less water, same dose", bitterThin.change_next);
+const sourStrong = await fix(["sour", "strong"]);
+check(sourStrong.change_next.direction === "more water", "sour and strong: more water", sourStrong.change_next);
+check((await fix(["sour", "bitter"])).change_next.confidence === "low", "sour and bitter together is low confidence");
+const impossible = await call("fix_cup", { taste: ["thin", "strong"] });
+check(impossible.isError === true && /both thin and strong/.test(impossible.content[0].text), "thin and strong together is questioned");
+check((await call("fix_cup", { taste: [] })).isError === true && (await call("fix_cup", { taste: ["yummy"] })).isError === true, "fix_cup needs known taste words");
+check((await call("fix_cup", { taste: ["sour"], bean: "no such bean" })).isError === true, "fix_cup says when no brew matches");
+check((await call("fix_cup", { taste: ["sour"], cup: { grind_size: "5" } })).isError === true, "fix_cup with cup needs the bean");
+const unsaved = await fix(["bitter"], { cup: { ...Object.fromEntries(["dose_g", "water_ml", "temperature_c"].map((k) => [k, base[k]])), grind_size: "5.0", rating: 2 } });
+check(unsaved.cup.source === "from the chat" && unsaved.previous_brew.grind_size === "5.2" && unsaved.last_change.result === "worse" && unsaved.change_next.direction === "coarser", "a cup not saved yet is compared with the last logged one", unsaved);
+await upload([{ ...base, date: at(5), rating: 4 }, { ...base, date: at(2), grind_size: "5.2", rating: 2 }]);
+const switched = await fix(["sour"]);
+check(switched.change_next.setting === "temperature" && switched.change_next.to === 96 && /finer/.test(switched.change_next.skipped), "a change that just rated worse isn't repeated", switched.change_next);
+await upload([{ ...base, date: at(5), temperature_c: 99, rating: 4 }, { ...base, date: at(2), temperature_c: 99, grind_size: "5.2", rating: 2 }]);
+const stuck = await fix(["sour"]);
+check(stuck.change_next.setting === null && /go back/.test(stuck.change_next.why), "out of options: go back to the better cup", stuck.change_next);
+await upload([{ ...V60, date: at(2) }]);
+const bare = await fix(["bitter"]);
+check(bare.change_next.direction === "coarser" && bare.last_change === null, "works for a brew logged without settings", bare);
+
+// --- dial in a new bag
+const step = (o = {}) => ({ grind_size: "5.4", temperature_c: 94, dose_g: 15, water_ml: 250, ...o });
+const plan = [step({ why: "baseline" }), step({ grind_size: "5.2" }), step({ grind_size: "5.2", temperature_c: 96 })];
+check((await call("check_dial_in", {})).isError === true, "no plan yet is explained");
+check((await call("plan_dial_in", { ...V60, brews: plan.slice(0, 2) })).isError === true, "a plan needs at least 3 brews");
+const twoAtOnce = await call("plan_dial_in", { ...V60, brews: [step(), step({ grind_size: "5.2", temperature_c: 96 }), step({ water_ml: 235 })] });
+check(twoAtOnce.isError === true && /brews\[1\]: changes more than one/.test(twoAtOnce.content[0].text) && !/brews\[2\]/.test(twoAtOnce.content[0].text), "two changes at once refused", twoAtOnce);
+const twin = await call("plan_dial_in", { ...V60, brews: [step(), step({ temperature_c: 94.4 }), step({ dose_g: 16, water_ml: 267 })] });
+check(twin.isError === true && /brews\[1\]: too close/.test(twin.content[0].text) && /brews\[2\]\.dose_g/.test(twin.content[0].text), "near-identical brews and dose changes refused", twin);
+const saved = (await call("plan_dial_in", { ...V60, brews: plan })).structuredContent;
+check(saved.saved && !saved.revised && saved.brews[2].changes.setting === "temperature" && saved.brews[2].changes.compared_with_brew === 2, "plan saved with what each brew changes", saved);
+await upload([]);
+const d0 = (await call("check_dial_in", {})).structuredContent;
+check(d0.next_brew.brew === 1 && d0.finished === false && d0.winner.status === "not enough ratings", "a new plan starts with brew 1", d0);
+await upload([
+  { ...base, date: at(100), rating: 5 }, // before the plan
+  { ...base, date: at(3), dose_g: 15.1, rating: 3 },
+  { ...base, date: at(2), grind_size: "5.20", rating: 4 },
+  { ...base, date: at(1), method: "Test Orea", rating: 5 },
+  { ...V60, date: at(0.5), grind_size: "5.2", rating: 5 }, // temperature not logged: could be 2 or 3
+]);
+const d1 = (await call("check_dial_in", { bean: "ETHIOPIA" })).structuredContent;
+check(d1.brews[0].logged.length === 1 && d1.brews[0].average_rating === 3 && d1.brews[1].logged.length === 1, "logged brews land on their planned brew", d1.brews);
+check(d1.next_brew.brew === 3 && d1.winner.status === "leading so far" && d1.winner.brews.join() === "2", "next brew and leader", d1);
+check(d1.other_brews_of_this_bean.length === 2 && /differ/.test(d1.other_brews_of_this_bean[0].reason) && /2 or 3/.test(d1.other_brews_of_this_bean[1].reason), "off-plan and unclear brews are listed apart", d1.other_brews_of_this_bean);
+const finished = [{ ...base, date: at(3), rating: 3 }, { ...base, date: at(2), grind_size: "5.2", rating: 4 }, { ...base, date: at(1), grind_size: "5.2", temperature_c: 96, rating: 5 }];
+await upload(finished);
+const d2 = (await call("check_dial_in", {})).structuredContent;
+check(d2.finished && d2.next_brew === null && d2.winner.status === "winner" && d2.winner.brews.join() === "3", "finished plan names the winner", d2);
+await upload(finished.map((b) => ({ ...b, rating: 4 })));
+check((await call("check_dial_in", {})).structuredContent.winner.status === "tie", "equal ratings are a tie");
+const revised = (await call("plan_dial_in", { ...V60, bean: "test ethiopia washed", brews: [plan[0], plan[1], step({ grind_size: "5.2", water_ml: 235 })] })).structuredContent;
+const d3 = (await call("check_dial_in", {})).structuredContent;
+check(revised.revised && revised.counts_brews_from === saved.counts_brews_from && d3.brews[1].logged.length === 1 && d3.next_brew.brew === 3, "a revised plan keeps the brews already made", d3);
+await call("plan_dial_in", { ...V60, brews: plan, count_from: new Date(Date.now() + 86400000).toISOString().slice(0, 10) });
+check((await call("check_dial_in", {})).structuredContent.next_brew.brew === 1, "count_from starts over for a new bag");
+const inbox3 = await j("/app/inbox", { headers: dev });
+check(inbox3.body.proposals.length === 1, "dial-in plans never enter the phone's inbox");
 
 // --- sign out AI apps
 const signout = await j("/app/ai-access", { method: "DELETE", headers: dev });
