@@ -19,7 +19,7 @@
 // Setup (Cloudflare): bind a D1 database as DB and add the secret OWNER_CODE (12+ characters).
 // Proposals older than 30 days are deleted. The inventory snapshot is replaced on each upload.
 
-const VERSION = "flowstate-mailbox-1.2.0";
+const VERSION = "flowstate-mailbox-1.3.0";
 const PROTOCOL_VERSIONS = [
   "2025-11-25",
   "2025-06-18",
@@ -40,19 +40,22 @@ const PLAN_RETENTION_MS = 180 * DAY_MS;
 const PLAN_GRACE_MS = DAY_MS / 2; // a cup brewed earlier the same day still counts for a new plan
 const SAME_TEMPERATURE_C = 0.5; // settings this close count as the same (scales and kettles wobble)
 const SAME_RATIO = 0.25;
+const SAME_STEEP_S = 2;
 const LINK_CHUNK = 400; // Beanconqueror's handoff decoder accepts at most 400 characters per chunk
 const SCOPE = "flowstate";
 const NAME = "Flow State mailbox";
 let schemaReady = false;
 
-const SERVER_INSTRUCTIONS = `Flow State mailbox for the owner's Flow State coffee app (a Beanconqueror fork). Use it whenever the user talks about their coffee, beans, grinders, brewers or brews.
+const SERVER_INSTRUCTIONS = `Flow State mailbox for the owner's Flow State coffee and tea app (a Beanconqueror fork). Use it whenever the user talks about their coffee, tea, beans, grinders, brewers or brews. Tea is its own category: teas, past_teas and tea_brews are tea; beans, past_beans and brews are coffee. Keep them apart, and don't bring up one when the user asks about the other.
 - Before recommending a recipe or answering about their gear or beans, call get_coffee_context: it holds their current beans, grinders (with burrs in the name or note), brewers, water and recent brews with ratings. Grind settings are only meaningful for the grinder they were recorded on.
 - To answer questions about past brews ("what worked best for this bean?"), call search_brews, e.g. with bean and sort: rating; it covers the whole history, not just recent brews.
 - When the user describes a brew they made ("18 g of X, 93 C, 45 s bloom, 3 pours..."), call propose_brew. Use names exactly as they appear in get_coffee_context when they match. Ask only if the dose, water or method is truly unclear.
 - When the user shows or describes a new bag and wants a recipe: read the bag (look up the roaster's page if you can), call get_coffee_context for their gear and water, and search_brews for similar coffees (same roaster, origin or process) to learn from their history. Recommend an exact recipe for their own grinder and brewer: dose, ratio, temperature, grind setting, bloom, pour structure and target time.
 - Then offer to save it: propose_bean with what the bag and roaster say (don't invent details) plus the recipe, which is kept in the bean's note.
+- Tea works the same way, with these differences. Pass drink: tea to search_brews. No grinder: leave grinder and grind_size out. dose_g is grams of leaf. Give each steep in infusions (water, seconds, temperature), with water_ml and brew_time_s as the totals. For a new tea, read the package, look up the seller's page if you can, and recommend leaf, water, temperature and a time for every steep, fitted to their brewer: a gaiwan usually means more leaf and several short steeps, a teapot or mug less leaf and one or a few longer ones. Save it with propose_bean, always with tea_type.
+- If they brew tea in something get_coffee_context doesn't list, set brewer_type in propose_brew when it's a gaiwan or a teapot, so the app can offer to add it.
 - When the user says how a cup tasted and wants it better ("sour and thin", "bitter finish"), call fix_cup. If that cup isn't logged in the app yet, pass its settings in cup. Tell them the ONE change and what stays the same, and mention what last_change shows about the change before it. Turn "finer" or "coarser" into a real setting for their grinder. Put their taste words in the brew's note when you log it, so the next cup can be compared.
-- To dial in a new bag, plan 3 or 4 brews that change one setting at a time and save them with plan_dial_in; ask first which brewer and grinder if unclear. The first brew is your best starting recipe. After each cup get a rating and taste, log it with propose_brew using the exact settings, and call check_dial_in for progress, the next brew and the leader. If a taste shows the rest of the plan is wrong, save a revised full plan; keep the brews already made in it.
+- To dial in a new bag, plan 3 or 4 brews that change one setting at a time and save them with plan_dial_in; ask first which brewer and grinder if unclear. The first brew is your best starting recipe. After each cup get a rating and taste, log it with propose_brew using the exact settings, and call check_dial_in for progress, the next brew and the leader. If a taste shows the rest of the plan is wrong, save a revised full plan; keep the brews already made in it. Dial-in plans are for coffee only; for tea, use fix_cup after each session.
 - A brew logged with propose_brew only shows up in fix_cup, search_brews and check_dial_in after the user saves it in Flow State.
 - Brews and beans: nothing is saved until the user confirms in Flow State. Tell the user it's waiting in the app, and give them the link from the reply too: tapping it on their phone opens the same import.
 - For recommendations, separate what their own brew history shows from general guidance, and say how confident you are.`;
@@ -75,6 +78,18 @@ const IDEMPOTENCY = {
   description:
     "A new random ID for this proposal (for example a UUID). Reuse it only to retry the same call.",
 };
+
+// Same keys as the app's TEA_TYPES enum.
+const TEA_TYPES = [
+  "GREEN",
+  "WHITE",
+  "YELLOW",
+  "OOLONG",
+  "BLACK",
+  "DARK",
+  "HERBAL",
+  "OTHER",
+];
 
 const BEAN_FIELDS = {
   name: {
@@ -103,6 +118,12 @@ const BEAN_FIELDS = {
     "Anything else worth keeping, including the roaster's brew recommendation",
   ),
   decaffeinated: { type: "boolean" },
+  tea_type: {
+    type: "string",
+    enum: TEA_TYPES,
+    description:
+      "Set this only when it is tea, and always then. DARK is pu-erh and other fermented teas, HERBAL is anything without tea leaves. For tea, name is the tea, roaster the seller, variety the cultivar, and harvest or pressing year goes in note.",
+  },
 };
 
 const BEAN = {
@@ -127,6 +148,23 @@ const POUR = {
   },
 };
 
+const INFUSIONS = {
+  type: "array",
+  maxItems: 20,
+  description: "Tea only: each steep in order",
+  items: {
+    type: "object",
+    additionalProperties: false,
+    required: ["steep_s"],
+    properties: {
+      steep_s: NUM(0, 86400, "Steep time in seconds"),
+      water_g: NUM(0, 5000, "Grams of water in this steep"),
+      temperature_c: NUM(0, 100, "Water temperature in Celsius"),
+      note: TEXT(200, "e.g. rinse, discarded; or how this steep tasted"),
+    },
+  },
+};
+
 const RECIPE = {
   type: "object",
   additionalProperties: false,
@@ -137,7 +175,7 @@ const RECIPE = {
     method: TEXT(200, "Brewer / method name as in get_coffee_context"),
     grinder: TEXT(200, "Grinder name as in get_coffee_context"),
     grind_size: TEXT(100, "Setting on that grinder"),
-    dose_g: NUM(0, 200, "Coffee dose in grams"),
+    dose_g: NUM(0, 200, "Coffee dose or tea leaf in grams"),
     water_ml: NUM(0, 100000, "Total brew water in ml (grams)"),
     temperature_c: NUM(0, 100, "Water temperature in Celsius"),
     bloom_time_s: NUM(0, 3600, "Bloom time in seconds"),
@@ -147,7 +185,12 @@ const RECIPE = {
       items: POUR,
       description: "Pour structure in order, including the bloom pour",
     },
-    target_brew_time_s: NUM(0, 86400, "Target total brew time in seconds"),
+    infusions: INFUSIONS,
+    target_brew_time_s: NUM(
+      0,
+      86400,
+      "Target total brew time in seconds (for tea, all steeps together)",
+    ),
     why: TEXT(
       1000,
       "Short reasoning: what in the bag, the owner's history or general guidance led here",
@@ -191,9 +234,9 @@ const TASTES = {
 const TOOLS = [
   {
     name: "get_coffee_context",
-    title: "Get coffee inventory and history",
+    title: "Get coffee and tea inventory and history",
     description:
-      "Returns the owner's current beans, grinders, brewers, water and recent brews as last uploaded by the Flow State app, with the upload time.",
+      "Returns the owner's current beans and teas, grinders, brewers, water and recent brews as last uploaded by the Flow State app, with the upload time.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -250,11 +293,15 @@ const TOOLS = [
               "Grind setting on that grinder, as the user says it",
             ),
             grinder_rpm: NUM(0, 3000, "Grinder RPM, if variable"),
-            dose_g: NUM(0, 200, "Coffee dose in grams"),
+            dose_g: NUM(0, 200, "Coffee dose or tea leaf in grams"),
             water_ml: NUM(0, 100000, "Total brew water in ml (grams)"),
             beverage_g: NUM(0, 100000, "Beverage weight in grams, if known"),
             temperature_c: NUM(0, 100, "Water temperature in Celsius"),
-            brew_time_s: NUM(0, 86400, "Total brew time in seconds"),
+            brew_time_s: NUM(
+              0,
+              86400,
+              "Total brew time in seconds (for tea, all steeps together)",
+            ),
             bloom_time_s: NUM(0, 3600, "Bloom time in seconds"),
             first_drip_time_s: NUM(0, 3600, "Time to first drip in seconds"),
             rating: {
@@ -270,6 +317,13 @@ const TOOLS = [
               items: POUR,
               description: "Pour structure in order, including the bloom pour",
             },
+            infusions: INFUSIONS,
+            brewer_type: {
+              type: "string",
+              enum: ["GAIWAN", "TEAPOT"],
+              description:
+                "Only for a tea brewer that get_coffee_context doesn't list yet, so the app can offer to add it",
+            },
             note: TEXT(4000, "Tasting notes and anything else the owner said"),
           },
         },
@@ -283,9 +337,9 @@ const TOOLS = [
   },
   {
     name: "propose_bean",
-    title: "Propose a new bag of beans",
+    title: "Propose a new bag of beans or tea",
     description:
-      "Sends a new bean to Flow State, from a bag photo or a roaster's description, optionally with the starting recipe you recommended. The owner confirms it in the app before it is saved.",
+      "Sends a new coffee bean or tea to Flow State, from a bag photo or a roaster's description, optionally with the starting recipe you recommended. The owner confirms it in the app before it is saved.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -303,13 +357,22 @@ const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        bean: TEXT(200, "Bean name contains this text (case-insensitive)"),
+        drink: {
+          type: "string",
+          enum: ["coffee", "tea"],
+          description:
+            "Which brews to search. Coffee and tea are never mixed. Default coffee.",
+        },
+        bean: TEXT(
+          200,
+          "Bean or tea name contains this text (case-insensitive)",
+        ),
         method: TEXT(200, "Brewer / method name contains this text"),
         grinder: TEXT(200, "Grinder name contains this text"),
         text: TEXT(200, "Note contains this text, e.g. a tasting word"),
         coffee: TEXT(
           200,
-          "Find brews of similar coffees: matches the bean's roaster, origin, region, variety, process, roast or roaster's notes, including finished bags (e.g. 'Kenya', 'anaerobic', 'Gesha')",
+          "Find brews of similar coffees or teas: matches the roaster or seller, origin, region, variety, process, roast, tea type or their notes, including finished bags (e.g. 'Kenya', 'anaerobic', 'oolong')",
         ),
         min_rating: NUM(0, 10, "Only brews rated at least this (owner scale)"),
         since: {
@@ -342,7 +405,7 @@ const TOOLS = [
     name: "fix_cup",
     title: "Fix a cup from how it tasted",
     description:
-      "For filter coffee: turns how a cup tasted into ONE setting to change next (grind, temperature or ratio), and compares the cup with the one before it on the same bean, brewer and grinder. Uses the latest matching logged brew unless cup is given. Read-only.",
+      "For filter coffee and tea: turns how a cup tasted into ONE setting to change next (grind, temperature or ratio; for tea, steep time instead of grind), and compares the cup with the one before it on the same bean, brewer and grinder. Uses the latest matching logged brew unless cup is given. Read-only.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -363,9 +426,19 @@ const TOOLS = [
           type: "object",
           additionalProperties: false,
           description:
-            "The cup's own settings, only when it isn't saved in the app yet. Then also give bean, method and grinder.",
+            "The cup's own settings, only when it isn't saved in the app yet. Then also give bean, method and, for coffee, grinder.",
           properties: {
             ...SETTINGS,
+            brew_time_s: NUM(
+              1,
+              86400,
+              "Tea only: all steeps together, seconds",
+            ),
+            tea: {
+              type: "boolean",
+              description:
+                "True when the cup is tea and the tea isn't in the app yet",
+            },
             rating: NUM(0, 10, "Owner's rating, only if they gave one"),
           },
         },
@@ -1090,20 +1163,16 @@ const TOOL_HANDLERS = {
       );
     const body = JSON.parse(row.body);
     const limit = args.recent_brews === undefined ? 30 : args.recent_brews;
-    let brews = Array.isArray(body.brews) ? body.brews : [];
-    if (args.bean_name) {
-      const needle = args.bean_name.trim().toLowerCase();
-      brews = brews.filter((b) =>
-        String(b.bean || "")
-          .toLowerCase()
-          .includes(needle),
-      );
-    }
+    const recent = (brews) =>
+      listOf(brews)
+        .filter((b) => contains(b.bean, args.bean_name))
+        .slice(0, limit);
     return {
       uploaded_at: new Date(row.updated_at).toISOString(),
       age_hours: Math.round((Date.now() - row.updated_at) / 36e5),
       ...body,
-      brews: brews.slice(0, limit),
+      brews: recent(body.brews),
+      tea_brews: recent(body.tea_brews),
     };
   },
 
@@ -1171,7 +1240,8 @@ const TOOL_HANDLERS = {
         "Flow State hasn't uploaded its brews yet. Ask the owner to open Flow State > AI mailbox and pair the phone.",
       );
     const body = JSON.parse(row.body);
-    const all = Array.isArray(body.brews) ? body.brews : [];
+    const tea = args.drink === "tea";
+    const all = listOf(tea ? body.tea_brews : body.brews);
     const has = (v, needle) =>
       !needle ||
       String(v || "")
@@ -1180,14 +1250,14 @@ const TOOL_HANDLERS = {
     const day = (b) => String(b.date || "").slice(0, 10);
     let similar = null;
     if (args.coffee) {
-      const beans = [
-        ...(Array.isArray(body.beans) ? body.beans : []),
-        ...(Array.isArray(body.past_beans) ? body.past_beans : []),
-      ];
+      const beans = tea
+        ? [...listOf(body.teas), ...listOf(body.past_teas)]
+        : [...listOf(body.beans), ...listOf(body.past_beans)];
       const facts = (x) =>
         [
           x.roaster,
           x.roast,
+          x.tea_type,
           x.aromatics,
           ...(x.origins || []).flatMap((o) => [
             o.country,
@@ -1237,6 +1307,7 @@ const TOOL_HANDLERS = {
             (rated.reduce((s, b) => s + b.rating, 0) / rated.length) * 10,
           ) / 10
         : null,
+      drink: tea ? "tea" : "coffee",
       note: "Grind settings only compare within the same grinder. A high rating on one brew is weak evidence; look for repeats.",
       brews: found.slice(0, limit),
     };
@@ -1247,7 +1318,7 @@ const TOOL_HANDLERS = {
       throw new ToolProblem(
         "Give bean along with cup, so it can be compared with earlier cups of that coffee.",
       );
-    const { brews, uploaded_at, rating_scale } = await loadBrews(ctx);
+    const { brews, uploaded_at, rating_scale, isTea } = await loadBrews(ctx);
     const matching = brews.filter(
       (b) =>
         contains(b.bean, args.bean) &&
@@ -1276,15 +1347,16 @@ const TOOL_HANDLERS = {
         sameName(b.method, cup.method) &&
         sameName(b.grinder, cup.grinder),
     );
-    const last = before ? compareBrews(before, cup) : null;
+    const tea = Boolean(cup.tea) || isTea(cup.bean);
+    const last = before ? compareBrews(before, cup, tea) : null;
     return {
       uploaded_at,
       rating_scale,
       cup: { source: args.cup ? "from the chat" : "logged brew", ...cup },
-      change_next: nextChange(args.taste, cup, last),
+      change_next: nextChange(args.taste, cup, last, tea),
       last_change: last,
       previous_brew: before || null,
-      note: "General brewing guidance applied to this cup, not proof. Check that cup is the one the owner means. Grind numbers usually go up for coarser; confirm for this grinder. If last_change got worse, going back to previous_brew is also a fair next step.",
+      note: `General brewing guidance applied to this cup, not proof. Check that cup is the one the owner means. ${tea ? "Steep time is all steeps together; spread a change over them, and see the brew's note for each steep." : "Grind numbers usually go up for coarser; confirm for this grinder."} If last_change got worse, going back to previous_brew is also a fair next step.`,
     };
   },
 
@@ -1292,6 +1364,10 @@ const TOOL_HANDLERS = {
     const problems = planProblems(args.brews);
     if (problems.length) throw new ToolProblem(formatProblems(problems));
     const bean = args.bean.trim();
+    if (await isKnownTea(ctx, bean))
+      throw new ToolProblem(
+        "Not saved. Dial-in plans are for coffee. For tea, log each session and use fix_cup for the next change.",
+      );
     const now = Date.now();
     const old = await ctx.env.DB.prepare(
       "SELECT * FROM dial_ins WHERE lower(bean) = lower(?1) ORDER BY id DESC LIMIT 1",
@@ -1403,6 +1479,22 @@ const TOOL_HANDLERS = {
 
 // ---------------------------------------------------------------- taste fixes and dial-in
 
+// Unlike loadBrews, fine with a phone that hasn't uploaded yet.
+async function isKnownTea(ctx, bean) {
+  const row = await ctx.env.DB.prepare(
+    "SELECT body FROM context WHERE id = 1",
+  ).first();
+  return Boolean(row) && teaNames(JSON.parse(row.body)).has(plainName(bean));
+}
+
+function teaNames(body) {
+  return new Set(
+    [...listOf(body.teas), ...listOf(body.past_teas)].map((x) =>
+      plainName(x.name),
+    ),
+  );
+}
+
 async function loadBrews(ctx) {
   const row = await ctx.env.DB.prepare(
     "SELECT body, updated_at FROM context WHERE id = 1",
@@ -1412,15 +1504,18 @@ async function loadBrews(ctx) {
       "Flow State hasn't uploaded its brews yet. Ask the owner to open Flow State > AI mailbox and pair the phone.",
     );
   const body = JSON.parse(row.body);
+  const teas = teaNames(body);
   return {
     uploaded_at: new Date(row.updated_at).toISOString(),
     rating_scale: body.rating_scale,
-    brews: (Array.isArray(body.brews) ? [...body.brews] : []).sort(
+    isTea: (bean) => teas.has(plainName(bean)),
+    brews: [...listOf(body.brews), ...listOf(body.tea_brews)].sort(
       (a, b) => brewTime(b) - brewTime(a),
     ),
   };
 }
 
+const listOf = (v) => (Array.isArray(v) ? v : []);
 const brewTime = (b) => Date.parse(b.date || "") || 0;
 const plainName = (v) =>
   String(v ?? "")
@@ -1444,10 +1539,22 @@ function sameGrind(a, b) {
   return Number.isNaN(x) || Number.isNaN(y) ? sameName(a, b) : x === y;
 }
 
-// Which of grind, temperature and ratio differ. A setting missing on either side is left out.
-function settingChanges(from, to) {
+// Which of grind (steep time for tea), temperature and ratio differ. A setting missing on either side is left out.
+function settingChanges(from, to, tea = false) {
   const changes = [];
   if (
+    tea &&
+    from.brew_time_s &&
+    to.brew_time_s &&
+    Math.abs(from.brew_time_s - to.brew_time_s) > SAME_STEEP_S
+  )
+    changes.push({
+      setting: "steep time",
+      from: from.brew_time_s,
+      to: to.brew_time_s,
+    });
+  if (
+    !tea &&
     from.grind_size &&
     to.grind_size &&
     !sameGrind(from.grind_size, to.grind_size)
@@ -1474,11 +1581,14 @@ function settingChanges(from, to) {
   return changes;
 }
 
-function compareBrews(before, cup) {
-  const changed = settingChanges(before, cup);
-  const missing = ["grind_size", "temperature_c", "dose_g", "water_ml"].filter(
-    (k) => !before[k] || !cup[k],
-  );
+function compareBrews(before, cup, tea) {
+  const changed = settingChanges(before, cup, tea);
+  const missing = [
+    tea ? "brew_time_s" : "grind_size",
+    "temperature_c",
+    "dose_g",
+    "water_ml",
+  ].filter((k) => !before[k] || !cup[k]);
   const change =
     isRated(before) && isRated(cup)
       ? Math.round((cup.rating - before.rating) * 10) / 10
@@ -1501,7 +1611,8 @@ function compareBrews(before, cup) {
 
 // Effects follow the usual extraction and strength model: finer, hotter or more water extracts more;
 // less water per gram makes a stronger cup.
-function nextChange(taste, cup, last) {
+// Tea has no grind: a longer or shorter steep takes its place.
+function nextChange(taste, cup, last, tea) {
   const needs = (key) =>
     new Set(taste.map((t) => TASTES[t][key]).filter(Boolean));
   const extraction = needs("extraction");
@@ -1537,9 +1648,23 @@ function nextChange(taste, cup, last) {
         ? "Weak without being sour or bitter: use less water for the same dose."
         : "Too strong without being sour or bitter: use more water for the same dose.";
   }
+  if (tea) {
+    options = options.map(
+      (o) => ({ finer: "longer", coarser: "shorter" })[o] || o,
+    );
+    why = why
+      .replace("from the grounds", "from the leaf")
+      .replace(
+        /usually mean uneven extraction\..*/,
+        "often mean the leaf was steeped too long to make up for too little of it, or unevenly. Shorten the steep first.",
+      );
+  }
   const t = cup.temperature_c;
+  const [coolest, hottest] = tea ? [60, 99] : [82, 97];
   options = options.filter(
-    (o) => !(o === "hotter" && t >= 97) && !(o === "cooler" && t && t <= 82),
+    (o) =>
+      !(o === "hotter" && t >= hottest) &&
+      !(o === "cooler" && t && t <= coolest),
   );
   // Don't push further in a direction the owner just rated worse.
   const failed = last && last.clear_test && last.result === "worse";
@@ -1547,7 +1672,7 @@ function nextChange(taste, cup, last) {
     const c = last.changed[0];
     if (c.setting !== settingOf(o)) return false;
     const up = Number(c.to) > Number(c.from);
-    return ["coarser", "hotter", "more water"].includes(o) ? up : !up;
+    return ["coarser", "longer", "hotter", "more water"].includes(o) ? up : !up;
   };
   const tried = failed ? options.find(isRepeat) : undefined;
   if (tried) options = options.filter((o) => o !== tried);
@@ -1562,10 +1687,11 @@ function nextChange(taste, cup, last) {
   const out = {
     setting,
     direction: pick,
-    ...targetFor(pick, cup),
-    keep_the_same: ["dose", "grind", "temperature", "ratio", "pours"].filter(
-      (k) => k !== setting,
-    ),
+    ...targetFor(pick, cup, tea),
+    keep_the_same: (tea
+      ? ["leaf", "steep time", "temperature", "ratio", "number of steeps"]
+      : ["dose", "grind", "temperature", "ratio", "pours"]
+    ).filter((k) => k !== setting),
     why,
     if_that_fails: options[1] || null,
     confidence:
@@ -1575,18 +1701,26 @@ function nextChange(taste, cup, last) {
   };
   if (tried) out.skipped = `"${tried}" was the last change and rated worse.`;
   if (taste.includes("flat"))
-    out.also_check =
-      "Flat cups can also come from old beans or very soft or hard water, which no setting fixes.";
+    out.also_check = `Flat cups can also come from old ${tea ? "tea" : "beans"} or very soft or hard water, which no setting fixes.`;
   return out;
 }
 
 function settingOf(direction) {
   if (direction === "finer" || direction === "coarser") return "grind";
+  if (direction === "longer" || direction === "shorter") return "steep time";
   if (direction === "hotter" || direction === "cooler") return "temperature";
   return "ratio";
 }
 
-function targetFor(direction, cup) {
+function targetFor(direction, cup, tea) {
+  if (settingOf(direction) === "steep time") {
+    const s = cup.brew_time_s;
+    if (!s) return { from: null, to: `about a fifth ${direction}` };
+    return {
+      from: s,
+      to: Math.round(s * (direction === "longer" ? 1.2 : 0.8)),
+    };
+  }
   if (settingOf(direction) === "grind")
     return {
       from: cup.grind_size || null,
@@ -1594,19 +1728,25 @@ function targetFor(direction, cup) {
     };
   if (settingOf(direction) === "temperature") {
     const t = cup.temperature_c;
-    if (!t) return { from: null, to: `2 °C ${direction}` };
+    const step = tea ? 5 : 2; // tea is brewed over a much wider range than coffee
+    if (!t) return { from: null, to: `${step} °C ${direction}` };
     return {
       from: t,
-      to: direction === "hotter" ? Math.min(t + 2, 98) : t - 2,
+      to:
+        direction === "hotter" ? Math.min(t + step, tea ? 100 : 98) : t - step,
     };
   }
   const ratio = ratioOf(cup);
+  // One step on a 1:16 coffee is about a sixteenth; tea ratios run from 1:15 to 1:100, so scale it.
+  const step = tea ? (ratio || 0) * 0.15 : 1;
   if (!ratio)
     return {
       from: null,
-      to: `about 1 g of water per gram of coffee ${direction === "more water" ? "more" : "less"}`,
+      to: tea
+        ? `about 15% ${direction}`
+        : `about 1 g of water per gram of coffee ${direction === "more water" ? "more" : "less"}`,
     };
-  const to = ratio + (direction === "more water" ? 1 : -1);
+  const to = ratio + (direction === "more water" ? step : -step);
   return {
     from: `1:${roundRatio(ratio)}`,
     to: `1:${roundRatio(to)}`,
@@ -1759,6 +1899,7 @@ function brewEnvelope(b, beanDetails) {
       brew.ratio = Math.round((b.water_ml / b.dose_g) * 10) / 10;
   }
   if (b.temperature_c !== undefined) brew.temperature = b.temperature_c;
+  if (b.brewer_type) brew.preparationType = b.brewer_type;
   if (b.grind_size) brew.grindSize = b.grind_size.trim();
   if (b.grinder) brew.grinderName = b.grinder.trim();
   if (b.grinder_rpm !== undefined) brew.grinderRpm = b.grinder_rpm;
@@ -1770,6 +1911,8 @@ function brewEnvelope(b, beanDetails) {
   if (b.note) notes.push(b.note.trim());
   if (Array.isArray(b.pours) && b.pours.length)
     notes.push("Pours: " + b.pours.map(pourText).join("; "));
+  if (Array.isArray(b.infusions) && b.infusions.length)
+    notes.push("Steeps: " + b.infusions.map(steepText).join("; "));
   if (notes.length) brew.note = notes.join("\n\n");
   const envelope = {
     v: 1,
@@ -1787,7 +1930,18 @@ function brewEnvelope(b, beanDetails) {
     envelope.bean = handoffBean({ ...(beanDetails || {}), name: beanName });
   if (Array.isArray(b.pours) && b.pours.length)
     envelope.imported.params.pours = b.pours;
+  if (Array.isArray(b.infusions) && b.infusions.length)
+    envelope.imported.params.infusions = b.infusions;
   return envelope;
+}
+
+function steepText(p, i) {
+  const parts = [
+    `${p.steep_s} s`,
+    p.water_g !== undefined ? `${p.water_g} g` : "",
+    p.temperature_c !== undefined ? `${p.temperature_c} °C` : "",
+  ].filter(Boolean);
+  return `${i + 1}) ${parts.join(", ")}${p.note ? ` (${p.note.trim()})` : ""}`;
 }
 
 function pourText(p) {
@@ -1825,6 +1979,8 @@ function recipeText(r) {
           )
           .join(", "),
     );
+  if (r.infusions && r.infusions.length)
+    lines.push("Steeps: " + r.infusions.map(steepText).join("; "));
   if (r.target_brew_time_s !== undefined)
     lines.push(
       `Target time: ${Math.floor(r.target_brew_time_s / 60)}:${String(r.target_brew_time_s % 60).padStart(2, "0")}`,
@@ -1849,6 +2005,7 @@ function handoffBean(x) {
     aromatics: "aromatics",
     note: "note",
     decaffeinated: "decaffeinated",
+    tea_type: "teaType",
   };
   const out = {};
   for (const [k, v] of Object.entries(map)) {

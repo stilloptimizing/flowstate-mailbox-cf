@@ -213,6 +213,43 @@ await upload([{ ...V60, date: at(2) }]);
 const bare = await fix(["bitter"]);
 check(bare.change_next.direction === "coarser" && bare.last_change === null, "works for a brew logged without settings", bare);
 
+// --- tea
+const GAIWAN = { bean: "Test Dong Ding", method: "Test Gaiwan" };
+const session = { ...GAIWAN, dose_g: 6, water_ml: 300, temperature_c: 95, brew_time_s: 100 };
+const uploadTea = (brews) => j("/app/context", { method: "PUT", headers: dev, body: JSON.stringify({ ...snapshot, teas: [{ name: "Test Dong Ding", tea_type: "OOLONG" }], tea_brews: brews }) });
+const decode = (link) => {
+  const q = new URLSearchParams(link.split("?")[1]);
+  const all = [...q.keys()].filter((k) => k.startsWith("shareBrew")).map((_, i) => q.get("shareBrew" + i)).join("");
+  return JSON.parse(gunzipSync(Buffer.from(all, "base64url")).toString("utf8"));
+};
+const steeps = [{ steep_s: 10, water_g: 100, temperature_c: 95, note: "rinse, discarded" }, { steep_s: 25, water_g: 100 }, { steep_s: 65 }];
+const tea = await call("propose_bean", { idempotency_key: "tea-key-0001", bean: { name: "Test Dong Ding", tea_type: "OOLONG" }, recipe: { method: "Test Gaiwan", dose_g: 6, water_ml: 300, temperature_c: 95, infusions: steeps, target_brew_time_s: 100 } });
+const teaEnv = decode(tea.structuredContent.tap_link);
+check(teaEnv.bean.teaType === "OOLONG" && teaEnv.bean.note.includes("Steeps: 1) 10 s, 100 g, 95 °C (rinse, discarded); 2) 25 s, 100 g; 3) 65 s") && !/Grind|Pours/.test(teaEnv.bean.note), "tea proposal carries its type and steeps", teaEnv.bean);
+check(!("teaType" in beanEnv.bean), "coffee proposal has no tea type");
+check((await call("propose_bean", { idempotency_key: "tea-key-0002", bean: { name: "X", tea_type: "ROOIBOS" } })).isError === true, "unknown tea type refused");
+const teaBrew = await call("propose_brew", { idempotency_key: "tea-key-0003", brew: { method: "Test Gaiwan", bean_name: "Test Dong Ding", dose_g: 6, water_ml: 300, temperature_c: 95, brew_time_s: 100, brewer_type: "GAIWAN", infusions: steeps } });
+const teaBrewEnv = decode(teaBrew.structuredContent.tap_link);
+check(teaBrewEnv.brew.preparationType === "GAIWAN" && /Steeps: 1\)/.test(teaBrewEnv.brew.note) && !("grinderName" in teaBrewEnv.brew) && teaBrewEnv.imported.params.infusions.length === 3, "tea brew carries brewer type and steeps, no grinder", teaBrewEnv);
+await uploadTea([{ ...session, date: at(5), rating: 4 }, { ...session, date: at(2), brew_time_s: 130, rating: 3 }]);
+const oolongs = (await call("search_brews", { drink: "tea", coffee: "oolong" })).structuredContent;
+check(oolongs.matches === 2 && oolongs.history_size === 2 && oolongs.drink === "tea", "search_brews finds teas by type", oolongs);
+const coffeeOnly = (await call("search_brews", {})).structuredContent;
+check(coffeeOnly.history_size === 5 && !coffeeOnly.brews.some((b) => b.bean === "Test Dong Ding"), "search_brews never mixes tea into coffee", coffeeOnly);
+const teaCtx = (await call("get_coffee_context", { recent_brews: 1 })).structuredContent;
+check(teaCtx.brews.length === 1 && teaCtx.tea_brews.length === 1 && teaCtx.teas.length === 1 && teaCtx.beans.length === 1, "context lists teas and tea brews apart from coffee", teaCtx);
+const teaFix = async (taste, more = {}) => (await call("fix_cup", { taste, bean: "dong ding", ...more })).structuredContent;
+const bitterTea = await teaFix(["bitter"]);
+check(bitterTea.change_next.setting === "steep time" && bitterTea.change_next.to === 104 && bitterTea.change_next.if_that_fails === "cooler" && bitterTea.last_change.clear_test && bitterTea.last_change.result === "worse", "bitter tea: shorter steeps, compared with last session", bitterTea);
+const flatTea = await teaFix(["flat"]);
+check(flatTea.change_next.setting === "temperature" && flatTea.change_next.to === 100 && /longer/.test(flatTea.change_next.skipped), "tea: a longer steep that rated worse isn't repeated", flatTea.change_next);
+const words = JSON.stringify([bitterTea, flatTea, await teaFix(["thin"]), await teaFix(["sour", "bitter"]), await teaFix(["strong"])]);
+check(!/grind|coarser|finer|grounds|coffee|beans/i.test(words), "tea advice never mentions grinding or coffee", words.match(/.{30}(grind|coarser|finer|grounds|coffee|beans).{30}/i));
+const newTea = (await call("fix_cup", { taste: ["dry"], bean: "Unsaved Sencha", cup: { tea: true, dose_g: 5, water_ml: 200, temperature_c: 80, brew_time_s: 90 } })).structuredContent;
+check(newTea.change_next.direction === "shorter" && newTea.change_next.to === 72, "a tea not in the app yet still gets tea advice", newTea.change_next);
+const teaPlan = await call("plan_dial_in", { ...GAIWAN, grinder: "none", brews: [1, 2, 3].map((n) => ({ grind_size: String(n), temperature_c: 94, dose_g: 15, water_ml: 250 })) });
+check(teaPlan.isError === true && /for coffee/.test(teaPlan.content[0].text), "dial-in plans refuse tea");
+
 // --- dial in a new bag
 const step = (o = {}) => ({ grind_size: "5.4", temperature_c: 94, dose_g: 15, water_ml: 250, ...o });
 const plan = [step({ why: "baseline" }), step({ grind_size: "5.2" }), step({ grind_size: "5.2", temperature_c: 96 })];
@@ -250,7 +287,7 @@ check(revised.revised && revised.counts_brews_from === saved.counts_brews_from &
 await call("plan_dial_in", { ...V60, brews: plan, count_from: new Date(Date.now() + 86400000).toISOString().slice(0, 10) });
 check((await call("check_dial_in", {})).structuredContent.next_brew.brew === 1, "count_from starts over for a new bag");
 const inbox3 = await j("/app/inbox", { headers: dev });
-check(inbox3.body.proposals.length === 1, "dial-in plans never enter the phone's inbox");
+check(inbox3.body.proposals.map((p) => p.kind).join() === "bean,bean,brew", "dial-in plans never enter the phone's inbox");
 
 // --- sign out AI apps
 const signout = await j("/app/ai-access", { method: "DELETE", headers: dev });

@@ -4,7 +4,7 @@ The server half of [Flow State](https://github.com/stilloptimizing/flow-state) (
 
 A single-file Cloudflare Worker (`worker.js`, no dependencies, no build step) that lets
 Claude or ChatGPT read your coffee inventory and send brews and new beans to Flow State.
-It is the ATLAS mailbox pattern (stilloptimizing/ATLAS `mailbox/`), with coffee tools.
+It is the ATLAS mailbox pattern (stilloptimizing/ATLAS `mailbox/`), with coffee and tea tools.
 
 - `/mcp`: MCP server for Claude and ChatGPT. OAuth 2.1 with dynamic client registration and
   PKCE (S256); you approve each AI app once with your `OWNER_CODE`.
@@ -25,6 +25,13 @@ It is the ATLAS mailbox pattern (stilloptimizing/ATLAS `mailbox/`), with coffee 
 | `plan_dial_in`        | Saves a 3 to 4 brew plan for one bag, each brew changing exactly one setting. Refuses plans that change two at once. Kept in the mailbox for 180 days; nothing changes in the app.                                                                                              |
 | `check_dial_in`       | Read-only. Matches logged brews to the plan by their settings: what's done, what's next, and which brew leads on the owner's ratings.                                                                                                                                           |
 | `get_proposal_status` | Whether you applied or dismissed it.                                                                                                                                                                                                                                            |
+
+## Tea
+
+Tea is its own category. The phone uploads `teas`, `past_teas` and `tea_brews` beside the coffee lists, and `search_brews`
+takes `drink: tea`. `propose_bean` with a `tea_type` adds a tea; recipes and brews can list each steep in `infusions`.
+`fix_cup` suggests steep time instead of grind for tea. Dial-in plans are for coffee only. Saving a tea needs a Flow State
+app version with the Tea tab; an older app would save it as a coffee bean.
 
 ## Phone flow
 
@@ -63,7 +70,7 @@ need no Cloudflare dashboard visit. Only a new secret or binding would; none is 
 npm ci
 echo 'OWNER_CODE=local-owner-code-0123456789' > .dev.vars
 npx wrangler dev --local --port 8787 --ip 127.0.0.1   # terminal 1
-node test/mailbox-test.mjs                              # terminal 2: expect "72 checks passed, 0 failed"
+node test/mailbox-test.mjs                              # terminal 2: expect "84 checks passed, 0 failed"
 ```
 
 Run the test only against a local Worker. Delete `.wrangler/` to start from an empty database.
