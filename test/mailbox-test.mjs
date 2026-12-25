@@ -56,7 +56,9 @@ const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabiliti
 check(init.body.result && init.body.result.serverInfo.name === "flowstate-mailbox", "initialize", init.body);
 const list = await rpc("tools/list", {});
 const names = list.body.result.tools.map((t) => t.name).sort();
-check(JSON.stringify(names) === JSON.stringify(["get_coffee_context", "get_proposal_status", "propose_bean", "propose_brew"]), "tools listed", names);
+check(JSON.stringify(names) === JSON.stringify(["get_coffee_context", "get_proposal_status", "propose_bean", "propose_brew", "search_brews"]), "tools listed", names);
+const ann = Object.fromEntries(list.body.result.tools.map((t) => [t.name, t.annotations || {}]));
+check(ann.search_brews.readOnlyHint === true && ann.get_coffee_context.readOnlyHint === true && ann.propose_brew.readOnlyHint === false && ann.propose_bean.destructiveHint === false, "tools carry read/write hints for ChatGPT", ann);
 
 // --- context before pairing
 const ctx0 = await call("get_coffee_context", {});
@@ -71,19 +73,38 @@ const dev = { Authorization: "Bearer " + pair.body.device_token, "Content-Type":
 const snapshot = {
   app: "Flow State test",
   rating_scale: 5,
-  beans: [{ name: "Test Ethiopia Washed", roaster: "Example Roasters", roastingDate: "2026-12-01" }],
+  beans: [{ name: "Test Ethiopia Washed", roaster: "Example Roasters", roastingDate: "2026-12-01", origins: [{ country: "Ethiopia", processing: "Washed" }] }],
+  past_beans: [{ name: "Other bean", roaster: "Kenya Test Roasters", origins: [{ country: "Kenya", processing: "Natural" }] }],
   grinders: [{ name: "Test Grinder SSP MP" }],
   methods: [{ name: "Test V60", type: "V60" }],
   waters: [],
   brews: [
     { date: "2026-12-10T08:00:00Z", bean: "Test Ethiopia Washed", method: "Test V60", grinder: "Test Grinder SSP MP", grind_size: "5.2", rating: 4 },
     { date: "2026-12-09T08:00:00Z", bean: "Other bean", method: "Test V60", rating: 3 },
+    { date: "2026-11-20T08:00:00Z", bean: "Test Ethiopia Washed", method: "Test Orea", grinder: "Test Grinder SSP MP", grind_size: "5.8", rating: 5, note: "Juicy, jasmine" },
+    { date: "2026-11-18T08:00:00Z", bean: "Test Ethiopia Washed", method: "Test V60", grinder: "Other Grinder", grind_size: "22", rating: 2, note: "Bitter" },
+    { date: "2026-11-15T08:00:00Z", bean: "Test Ethiopia Washed", method: "Test V60", grinder: "Test Grinder SSP MP", grind_size: "5.0" },
   ],
 };
 const put = await j("/app/context", { method: "PUT", headers: dev, body: JSON.stringify(snapshot) });
 check(put.status === 200 && put.body.ok, "inventory uploaded");
 const ctx1 = await call("get_coffee_context", { bean_name: "ethiopia" });
-check(ctx1.structuredContent && ctx1.structuredContent.brews.length === 1 && ctx1.structuredContent.beans.length === 1, "context filtered by bean", ctx1);
+check(ctx1.structuredContent && ctx1.structuredContent.brews.length === 4 && ctx1.structuredContent.beans.length === 1, "context filtered by bean", ctx1);
+const unknownSearch = await call("search_brews", { sort: "best" });
+check(unknownSearch.isError === true && /rating, newest, oldest/.test(unknownSearch.content[0].text), "search_brews rejects unknown sort");
+const best = (await call("search_brews", { bean: "ethiopia", sort: "rating" })).structuredContent;
+check(best && best.history_size === 5 && best.matches === 4 && best.rated_matches === 3 && best.average_rating === 3.7, "search_brews counts and average", best);
+check(best.brews.map((b) => b.rating ?? 0).join(",") === "5,4,2,0" && best.brews[0].grind_size === "5.8", "search_brews sorts best first", best.brews);
+const filtered = (await call("search_brews", { bean: "ethiopia", grinder: "ssp", min_rating: 4, limit: 1 })).structuredContent;
+check(filtered.matches === 2 && filtered.brews.length === 1 && filtered.brews[0].rating === 4, "search_brews filters grinder, rating and limit", filtered);
+const kenya = (await call("search_brews", { coffee: "kenya" })).structuredContent;
+check(kenya.matches === 1 && kenya.brews[0].bean === "Other bean", "search_brews finds similar coffees in finished bags", kenya);
+const washed = (await call("search_brews", { coffee: "WASHED", min_rating: 4 })).structuredContent;
+check(washed.matches === 2 && washed.brews.every((b) => b.bean === "Test Ethiopia Washed"), "search_brews coffee filter combines with rating", washed);
+const dated = (await call("search_brews", { since: "2026-11-16", until: "2026-11-30", text: "JASMINE" })).structuredContent;
+check(dated.matches === 1 && dated.brews[0].method === "Test Orea", "search_brews filters dates and note text", dated);
+const oldest = (await call("search_brews", { sort: "oldest", limit: 1 })).structuredContent;
+check(oldest.brews[0].date === "2026-11-15T08:00:00Z", "search_brews oldest first", oldest.brews);
 const unpaired = await j("/app/inbox", { headers: { Authorization: "Bearer " + "x".repeat(43) } });
 check(unpaired.status === 401, "app API needs device token");
 
@@ -135,7 +156,7 @@ check(env.bean && env.bean.name === "Test Ethiopia Washed" && env.imported.sourc
 // --- AI proposes a bean
 const beanOnly = await call("propose_bean", { idempotency_key: "bean-key-0001", bean: { name: "Bare name" } });
 check(beanOnly.isError === true, "bean with name only refused");
-const bean = await call("propose_bean", { idempotency_key: "bean-key-0002", bean: { name: "Test Kenya AA", roaster: "Example Roasters", origin: "Kenya", process: "Washed", roasting_date: "2026-12-05", aromatics: "blackcurrant, grapefruit" } });
+const bean = await call("propose_bean", { idempotency_key: "bean-key-0002", bean: { name: "Test Kenya AA", roaster: "Example Roasters", origin: "Kenya", process: "Washed", roasting_date: "2026-12-05", aromatics: "blackcurrant, grapefruit" }, recipe: { method: "Test V60", grinder: "Test Grinder SSP MP", grind_size: "5.4", dose_g: 15, water_ml: 250, temperature_c: 95, bloom_time_s: 45, pours: [{ start_s: 0, water_g: 45, note: "bloom" }, { start_s: 45, water_g: 105 }, { start_s: 90, water_g: 100 }], target_brew_time_s: 180, why: "Dense washed Kenyan", confidence: "medium" } });
 check(bean.structuredContent && bean.structuredContent.status === "ready", "bean proposal saved", bean);
 
 if (process.env.DUMP_PAYLOADS) writeFileSync(process.env.DUMP_PAYLOADS, JSON.stringify({ brewLink: out.tap_link, beanLink: bean.structuredContent.tap_link }));
@@ -144,6 +165,9 @@ if (process.env.DUMP_PAYLOADS) writeFileSync(process.env.DUMP_PAYLOADS, JSON.str
 const inbox = await j("/app/inbox", { headers: dev });
 check(inbox.status === 200 && inbox.body.proposals.length === 2 && inbox.body.proposals[0].kind === "brew" && inbox.body.proposals[1].kind === "bean", "inbox lists both, oldest first", inbox.body);
 check(inbox.body.proposals[0].payload === payload, "inbox payload equals link payload");
+const beanEnv = JSON.parse(gunzipSync(Buffer.from(inbox.body.proposals[1].payload.replace(/-/g, "+").replace(/_/g, "/"), "base64")).toString("utf8"));
+const rnote = beanEnv.bean.note || "";
+check(/^Recommended recipe \(\d{4}-\d{2}-\d{2}\): Test V60 15 g : 250 g \(1:16\.7\) 95 °C/.test(rnote) && rnote.includes("Grind: Test Grinder SSP MP @ 5.4") && rnote.includes("Pours: 0s 45 g (bloom), 45s 105 g, 90s 100 g") && rnote.includes("Target time: 3:00") && rnote.includes("Confidence: medium"), "recommended recipe saved in the bean's note", rnote);
 const applied = await j(`/app/proposals/${out.proposal_id}`, { method: "POST", headers: dev, body: JSON.stringify({ status: "applied" }) });
 check(applied.status === 200, "brew marked applied");
 const twice = await j(`/app/proposals/${out.proposal_id}`, { method: "POST", headers: dev, body: JSON.stringify({ status: "dismissed" }) });

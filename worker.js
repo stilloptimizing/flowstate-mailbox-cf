@@ -18,14 +18,14 @@
 // Setup (Cloudflare): bind a D1 database as DB and add the secret OWNER_CODE (12+ characters).
 // Proposals older than 30 days are deleted. The inventory snapshot is replaced on each upload.
 
-const VERSION = 'flowstate-mailbox-1.0.0';
+const VERSION = "flowstate-mailbox-1.1.0";
 const PROTOCOL_VERSIONS = [
-  '2025-11-25',
-  '2025-06-18',
-  '2025-03-26',
-  '2024-11-05',
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
 ];
-const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 const DAY_MS = 86400000;
 const RETENTION_MS = 30 * DAY_MS;
 const ACCESS_TTL_MS = 60 * 60 * 1000;
@@ -36,201 +36,285 @@ const MAX_CLIENTS = 50;
 const MAX_CONTEXT_BYTES = 1_500_000;
 const MAX_PROPOSALS_PER_HOUR = 60;
 const LINK_CHUNK = 400; // Beanconqueror's handoff decoder accepts at most 400 characters per chunk
-const SCOPE = 'flowstate';
-const NAME = 'Flow State mailbox';
+const SCOPE = "flowstate";
+const NAME = "Flow State mailbox";
 let schemaReady = false;
 
 const SERVER_INSTRUCTIONS = `Flow State mailbox for the owner's Flow State coffee app (a Beanconqueror fork). Use it whenever the user talks about their coffee, beans, grinders, brewers or brews.
 - Before recommending a recipe or answering about their gear or beans, call get_coffee_context: it holds their current beans, grinders (with burrs in the name or note), brewers, water and recent brews with ratings. Grind settings are only meaningful for the grinder they were recorded on.
+- To answer questions about past brews ("what worked best for this bean?"), call search_brews, e.g. with bean and sort: rating; it covers the whole history, not just recent brews.
 - When the user describes a brew they made ("18 g of X, 93 C, 45 s bloom, 3 pours..."), call propose_brew. Use names exactly as they appear in get_coffee_context when they match. Ask only if the dose, water or method is truly unclear.
-- When the user shows or describes a new bag, call propose_bean with what the bag and roaster say; don't invent details.
+- When the user shows or describes a new bag and wants a recipe: read the bag (look up the roaster's page if you can), call get_coffee_context for their gear and water, and search_brews for similar coffees (same roaster, origin or process) to learn from their history. Recommend an exact recipe for their own grinder and brewer: dose, ratio, temperature, grind setting, bloom, pour structure and target time.
+- Then offer to save it: propose_bean with what the bag and roaster say (don't invent details) plus the recipe, which is kept in the bean's note.
 - Nothing is saved until the user confirms in Flow State. Tell the user it's waiting in the app, and give them the link from the reply too: tapping it on their phone opens the same import.
 - For recommendations, separate what their own brew history shows from general guidance, and say how confident you are.`;
 
 const NUM = (min, max, description) => ({
-  type: 'number',
+  type: "number",
   minimum: min,
   maximum: max,
   description,
 });
 const TEXT = (max, description) => ({
-  type: 'string',
+  type: "string",
   maxLength: max,
   description,
 });
 const IDEMPOTENCY = {
-  type: 'string',
+  type: "string",
   minLength: 8,
   maxLength: 80,
   description:
-    'A new random ID for this proposal (for example a UUID). Reuse it only to retry the same call.',
+    "A new random ID for this proposal (for example a UUID). Reuse it only to retry the same call.",
 };
 
 const BEAN_FIELDS = {
   name: {
-    type: 'string',
+    type: "string",
     minLength: 1,
     maxLength: 200,
     description:
-      'Bean name as on the bag, or the existing name from get_coffee_context.',
+      "Bean name as on the bag, or the existing name from get_coffee_context.",
   },
-  roaster: TEXT(200, 'Roaster'),
+  roaster: TEXT(200, "Roaster"),
   roasting_date: {
-    type: 'string',
-    pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$',
-    description: 'Roast date, YYYY-MM-DD',
+    type: "string",
+    pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+    description: "Roast date, YYYY-MM-DD",
   },
-  origin: TEXT(200, 'Country of origin'),
-  region: TEXT(200, 'Region'),
-  farm: TEXT(200, 'Farm or washing station'),
-  farmer: TEXT(200, 'Producer'),
-  elevation: TEXT(100, 'Elevation in metres, as text (a range is fine)'),
-  process: TEXT(200, 'Processing method, e.g. washed, natural, anaerobic'),
-  variety: TEXT(200, 'Variety or varieties'),
-  aromatics: TEXT(2000, 'Tasting notes from the roaster'),
+  origin: TEXT(200, "Country of origin"),
+  region: TEXT(200, "Region"),
+  farm: TEXT(200, "Farm or washing station"),
+  farmer: TEXT(200, "Producer"),
+  elevation: TEXT(100, "Elevation in metres, as text (a range is fine)"),
+  process: TEXT(200, "Processing method, e.g. washed, natural, anaerobic"),
+  variety: TEXT(200, "Variety or varieties"),
+  aromatics: TEXT(2000, "Tasting notes from the roaster"),
   note: TEXT(
     4000,
     "Anything else worth keeping, including the roaster's brew recommendation",
   ),
-  decaffeinated: { type: 'boolean' },
+  decaffeinated: { type: "boolean" },
 };
 
 const BEAN = {
-  type: 'object',
+  type: "object",
   additionalProperties: false,
-  required: ['name'],
+  required: ["name"],
   properties: BEAN_FIELDS,
 };
 
 const POUR = {
-  type: 'object',
+  type: "object",
   additionalProperties: false,
-  required: ['water_g'],
+  required: ["water_g"],
   properties: {
     start_s: NUM(
       0,
       3600,
-      'Seconds from the start of the brew when this pour began',
+      "Seconds from the start of the brew when this pour began",
     ),
-    water_g: NUM(0, 5000, 'Grams of water in this pour (not cumulative)'),
-    note: TEXT(200, 'Technique, e.g. center pour, swirl, Melodrip'),
+    water_g: NUM(0, 5000, "Grams of water in this pour (not cumulative)"),
+    note: TEXT(200, "Technique, e.g. center pour, swirl, Melodrip"),
   },
+};
+
+const RECIPE = {
+  type: "object",
+  additionalProperties: false,
+  required: ["method", "dose_g", "water_ml"],
+  description:
+    "A starting recipe recommended for this bean on the owner's own gear. It is saved in the bean's note, so later chats can see it.",
+  properties: {
+    method: TEXT(200, "Brewer / method name as in get_coffee_context"),
+    grinder: TEXT(200, "Grinder name as in get_coffee_context"),
+    grind_size: TEXT(100, "Setting on that grinder"),
+    dose_g: NUM(0, 200, "Coffee dose in grams"),
+    water_ml: NUM(0, 100000, "Total brew water in ml (grams)"),
+    temperature_c: NUM(0, 100, "Water temperature in Celsius"),
+    bloom_time_s: NUM(0, 3600, "Bloom time in seconds"),
+    pours: {
+      type: "array",
+      maxItems: 20,
+      items: POUR,
+      description: "Pour structure in order, including the bloom pour",
+    },
+    target_brew_time_s: NUM(0, 86400, "Target total brew time in seconds"),
+    why: TEXT(
+      1000,
+      "Short reasoning: what in the bag, the owner's history or general guidance led here",
+    ),
+    confidence: { type: "string", enum: ["low", "medium", "high"] },
+  },
+};
+
+const WRITE_HINTS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
 };
 
 const TOOLS = [
   {
-    name: 'get_coffee_context',
-    title: 'Get coffee inventory and history',
+    name: "get_coffee_context",
+    title: "Get coffee inventory and history",
     description:
       "Returns the owner's current beans, grinders, brewers, water and recent brews as last uploaded by the Flow State app, with the upload time.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       additionalProperties: false,
       properties: {
         recent_brews: {
-          type: 'integer',
+          type: "integer",
           minimum: 0,
           maximum: 200,
-          description: 'How many recent brews to include (default 30).',
+          description: "How many recent brews to include (default 30).",
         },
         bean_name: TEXT(
           200,
-          'Only include brews of beans whose name contains this text.',
+          "Only include brews of beans whose name contains this text.",
         ),
       },
     },
     annotations: { readOnlyHint: true },
   },
   {
-    name: 'propose_brew',
-    title: 'Propose a brew to log',
+    name: "propose_brew",
+    title: "Propose a brew to log",
+    annotations: WRITE_HINTS,
     description:
-      'Sends one brew to Flow State. The owner confirms it in the app before it is saved; missing beans, grinders or brewers are offered for creation there.',
+      "Sends one brew to Flow State. The owner confirms it in the app before it is saved; missing beans, grinders or brewers are offered for creation there.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       additionalProperties: false,
-      required: ['idempotency_key', 'brew'],
+      required: ["idempotency_key", "brew"],
       properties: {
         idempotency_key: IDEMPOTENCY,
         brew: {
-          type: 'object',
+          type: "object",
           additionalProperties: false,
-          required: ['method', 'water_ml', 'brew_time_s'],
+          required: ["method", "water_ml", "brew_time_s"],
           properties: {
             date: {
-              type: 'string',
+              type: "string",
               pattern:
-                '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,3})?)?(Z|[+-][0-9]{2}:[0-9]{2})$',
+                "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,3})?)?(Z|[+-][0-9]{2}:[0-9]{2})$",
               description:
-                'When it was brewed, ISO 8601 with offset. Defaults to now.',
+                "When it was brewed, ISO 8601 with offset. Defaults to now.",
             },
             method: {
-              type: 'string',
+              type: "string",
               minLength: 1,
               maxLength: 200,
               description:
-                'Brewer / preparation method name, e.g. the existing name from get_coffee_context.',
+                "Brewer / preparation method name, e.g. the existing name from get_coffee_context.",
             },
-            bean_name: TEXT(200, 'Bean name'),
-            grinder: TEXT(200, 'Grinder name as in get_coffee_context'),
+            bean_name: TEXT(200, "Bean name"),
+            grinder: TEXT(200, "Grinder name as in get_coffee_context"),
             grind_size: TEXT(
               100,
-              'Grind setting on that grinder, as the user says it',
+              "Grind setting on that grinder, as the user says it",
             ),
-            grinder_rpm: NUM(0, 3000, 'Grinder RPM, if variable'),
-            dose_g: NUM(0, 200, 'Coffee dose in grams'),
-            water_ml: NUM(0, 100000, 'Total brew water in ml (grams)'),
-            beverage_g: NUM(0, 100000, 'Beverage weight in grams, if known'),
-            temperature_c: NUM(0, 100, 'Water temperature in Celsius'),
-            brew_time_s: NUM(0, 86400, 'Total brew time in seconds'),
-            bloom_time_s: NUM(0, 3600, 'Bloom time in seconds'),
-            first_drip_time_s: NUM(0, 3600, 'Time to first drip in seconds'),
+            grinder_rpm: NUM(0, 3000, "Grinder RPM, if variable"),
+            dose_g: NUM(0, 200, "Coffee dose in grams"),
+            water_ml: NUM(0, 100000, "Total brew water in ml (grams)"),
+            beverage_g: NUM(0, 100000, "Beverage weight in grams, if known"),
+            temperature_c: NUM(0, 100, "Water temperature in Celsius"),
+            brew_time_s: NUM(0, 86400, "Total brew time in seconds"),
+            bloom_time_s: NUM(0, 3600, "Bloom time in seconds"),
+            first_drip_time_s: NUM(0, 3600, "Time to first drip in seconds"),
             rating: {
-              type: 'integer',
+              type: "integer",
               minimum: 0,
               maximum: 10,
               description:
                 "Owner's rating on their own scale (rating_scale in get_coffee_context), only if they gave one",
             },
             pours: {
-              type: 'array',
+              type: "array",
               maxItems: 20,
               items: POUR,
-              description: 'Pour structure in order, including the bloom pour',
+              description: "Pour structure in order, including the bloom pour",
             },
-            note: TEXT(4000, 'Tasting notes and anything else the owner said'),
+            note: TEXT(4000, "Tasting notes and anything else the owner said"),
           },
         },
         bean: {
           ...BEAN,
           description:
-            'Details for the bean, only if it may not exist in the app yet.',
+            "Details for the bean, only if it may not exist in the app yet.",
         },
       },
     },
   },
   {
-    name: 'propose_bean',
-    title: 'Propose a new bag of beans',
+    name: "propose_bean",
+    title: "Propose a new bag of beans",
     description:
-      "Sends a new bean to Flow State, from a bag photo or a roaster's description. The owner confirms it in the app before it is saved.",
+      "Sends a new bean to Flow State, from a bag photo or a roaster's description, optionally with the starting recipe you recommended. The owner confirms it in the app before it is saved.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       additionalProperties: false,
-      required: ['idempotency_key', 'bean'],
-      properties: { idempotency_key: IDEMPOTENCY, bean: BEAN },
+      required: ["idempotency_key", "bean"],
+      properties: { idempotency_key: IDEMPOTENCY, bean: BEAN, recipe: RECIPE },
     },
+    annotations: WRITE_HINTS,
   },
   {
-    name: 'get_proposal_status',
-    title: 'Check a proposal',
-    description: 'Shows whether the owner has applied or dismissed a proposal.',
+    name: "search_brews",
+    title: "Search brew history",
+    description:
+      "Searches the owner's whole brew history as last uploaded by the Flow State app. Filter by bean, method, grinder, rating, dates or note text, and sort by rating to find what worked best. Read-only.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       additionalProperties: false,
-      required: ['proposal_id'],
       properties: {
-        proposal_id: { type: 'string', minLength: 4, maxLength: 20 },
+        bean: TEXT(200, "Bean name contains this text (case-insensitive)"),
+        method: TEXT(200, "Brewer / method name contains this text"),
+        grinder: TEXT(200, "Grinder name contains this text"),
+        text: TEXT(200, "Note contains this text, e.g. a tasting word"),
+        coffee: TEXT(
+          200,
+          "Find brews of similar coffees: matches the bean's roaster, origin, region, variety, process, roast or roaster's notes, including finished bags (e.g. 'Kenya', 'anaerobic', 'Gesha')",
+        ),
+        min_rating: NUM(0, 10, "Only brews rated at least this (owner scale)"),
+        since: {
+          type: "string",
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          description: "Brewed on or after this date, YYYY-MM-DD",
+        },
+        until: {
+          type: "string",
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          description: "Brewed on or before this date, YYYY-MM-DD",
+        },
+        sort: {
+          type: "string",
+          enum: ["rating", "newest", "oldest"],
+          description:
+            "rating = best first (ties newest first). Default newest.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Max brews to return (default 20)",
+        },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "get_proposal_status",
+    title: "Check a proposal",
+    description: "Shows whether the owner has applied or dismissed a proposal.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["proposal_id"],
+      properties: {
+        proposal_id: { type: "string", minLength: 4, maxLength: 20 },
       },
     },
     annotations: { readOnlyHint: true },
@@ -240,14 +324,14 @@ const TOOLS = [
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const path = url.pathname.replace(/\/+$/, "") || "/";
     try {
-      if (path === '/') return statusPage(env, url);
-      if (path.startsWith('/.well-known/oauth-protected-resource'))
+      if (path === "/") return statusPage(env, url);
+      if (path.startsWith("/.well-known/oauth-protected-resource"))
         return json(resourceMetadata(url));
       if (
-        path === '/.well-known/oauth-authorization-server' ||
-        path === '/.well-known/openid-configuration'
+        path === "/.well-known/oauth-authorization-server" ||
+        path === "/.well-known/openid-configuration"
       )
         return json(authServerMetadata(url));
       if (!env.DB)
@@ -261,16 +345,16 @@ export default {
           "Setup isn't finished: add a secret named OWNER_CODE with 12 or more characters.",
         );
       await ensureSchema(env);
-      if (path === '/register') return await register(request, env);
-      if (path === '/authorize') return await authorize(request, env, url);
-      if (path === '/token') return await token(request, env);
-      if (path === '/mcp') return await handleMcp(request, env, url);
-      if (path.startsWith('/app/'))
-        return await handleApp(request, env, path.slice(5).split('/'));
-      return plain(404, 'Not found');
+      if (path === "/register") return await register(request, env);
+      if (path === "/authorize") return await authorize(request, env, url);
+      if (path === "/token") return await token(request, env);
+      if (path === "/mcp") return await handleMcp(request, env, url);
+      if (path.startsWith("/app/"))
+        return await handleApp(request, env, path.slice(5).split("/"));
+      return plain(404, "Not found");
     } catch (err) {
-      console.log('error', err && err.stack ? err.stack : String(err));
-      return plain(500, 'Server error. Nothing was changed.');
+      console.log("error", err && err.stack ? err.stack : String(err));
+      return plain(500, "Server error. Nothing was changed.");
     }
   },
 };
@@ -278,14 +362,14 @@ export default {
 // ---------------------------------------------------------------- storage
 
 const SCHEMA = [
-  'CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, name TEXT, created_at INTEGER NOT NULL, last_seen INTEGER)',
-  'CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS auth_codes (hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, expires_at INTEGER NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, expires_at INTEGER NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS failures (who TEXT NOT NULL, at INTEGER NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, idem_key TEXT UNIQUE NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL, client TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER)',
-  'CREATE TABLE IF NOT EXISTS context (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL, updated_at INTEGER NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, client TEXT, created_at INTEGER NOT NULL)',
+  "CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, name TEXT, created_at INTEGER NOT NULL, last_seen INTEGER)",
+  "CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS auth_codes (hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS failures (who TEXT NOT NULL, at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, idem_key TEXT UNIQUE NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL, client TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER)",
+  "CREATE TABLE IF NOT EXISTS context (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, client TEXT, created_at INTEGER NOT NULL)",
 ];
 
 async function ensureSchema(env) {
@@ -297,15 +381,15 @@ async function ensureSchema(env) {
 async function cleanup(env) {
   const now = Date.now();
   await env.DB.batch([
-    env.DB.prepare('DELETE FROM proposals WHERE created_at < ?1').bind(
+    env.DB.prepare("DELETE FROM proposals WHERE created_at < ?1").bind(
       now - RETENTION_MS,
     ),
-    env.DB.prepare('DELETE FROM auth_codes WHERE expires_at < ?1').bind(now),
-    env.DB.prepare('DELETE FROM tokens WHERE expires_at < ?1').bind(now),
-    env.DB.prepare('DELETE FROM failures WHERE at < ?1').bind(
+    env.DB.prepare("DELETE FROM auth_codes WHERE expires_at < ?1").bind(now),
+    env.DB.prepare("DELETE FROM tokens WHERE expires_at < ?1").bind(now),
+    env.DB.prepare("DELETE FROM failures WHERE at < ?1").bind(
       now - 15 * 60 * 1000,
     ),
-    env.DB.prepare('DELETE FROM sessions WHERE created_at < ?1').bind(
+    env.DB.prepare("DELETE FROM sessions WHERE created_at < ?1").bind(
       now - RETENTION_MS,
     ),
   ]);
@@ -315,22 +399,22 @@ async function cleanup(env) {
 
 function ownerCodeOk(env) {
   return (
-    typeof env.OWNER_CODE === 'string' && env.OWNER_CODE.trim().length >= 12
+    typeof env.OWNER_CODE === "string" && env.OWNER_CODE.trim().length >= 12
   );
 }
 
 async function sha256(text) {
   const buf = await crypto.subtle.digest(
-    'SHA-256',
+    "SHA-256",
     new TextEncoder().encode(text),
   );
   return b64url(new Uint8Array(buf));
 }
 
 function b64url(bytes) {
-  let s = '';
+  let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 function randomToken(bytes = 32) {
@@ -339,7 +423,7 @@ function randomToken(bytes = 32) {
 
 function randomCode(n) {
   const bytes = crypto.getRandomValues(new Uint8Array(n));
-  let s = '';
+  let s = "";
   for (const b of bytes) s += CODE_ALPHABET[b % CODE_ALPHABET.length];
   return s;
 }
@@ -354,12 +438,12 @@ async function safeEqual(a, b) {
 }
 
 function who(request) {
-  return request.headers.get('CF-Connecting-IP') || 'local';
+  return request.headers.get("CF-Connecting-IP") || "local";
 }
 
 async function tooManyFailures(env, request) {
   const row = await env.DB.prepare(
-    'SELECT COUNT(*) AS n FROM failures WHERE who = ?1 AND at > ?2',
+    "SELECT COUNT(*) AS n FROM failures WHERE who = ?1 AND at > ?2",
   )
     .bind(who(request), Date.now() - 15 * 60 * 1000)
     .first();
@@ -367,16 +451,16 @@ async function tooManyFailures(env, request) {
 }
 
 async function checkOwnerCode(env, request, given) {
-  if (await tooManyFailures(env, request)) return 'locked';
+  if (await tooManyFailures(env, request)) return "locked";
   if (
-    typeof given === 'string' &&
+    typeof given === "string" &&
     (await safeEqual(given.trim(), env.OWNER_CODE.trim()))
   )
-    return 'ok';
-  await env.DB.prepare('INSERT INTO failures (who, at) VALUES (?1, ?2)')
+    return "ok";
+  await env.DB.prepare("INSERT INTO failures (who, at) VALUES (?1, ?2)")
     .bind(who(request), Date.now())
     .run();
-  return 'wrong';
+  return "wrong";
 }
 
 // ---------------------------------------------------------------- OAuth 2.1 for AI apps
@@ -385,7 +469,7 @@ function resourceMetadata(url) {
   return {
     resource: `${url.origin}/mcp`,
     authorization_servers: [url.origin],
-    bearer_methods_supported: ['header'],
+    bearer_methods_supported: ["header"],
     scopes_supported: [SCOPE],
     resource_name: NAME,
   };
@@ -397,10 +481,10 @@ function authServerMetadata(url) {
     authorization_endpoint: `${url.origin}/authorize`,
     token_endpoint: `${url.origin}/token`,
     registration_endpoint: `${url.origin}/register`,
-    response_types_supported: ['code'],
-    grant_types_supported: ['authorization_code', 'refresh_token'],
-    code_challenge_methods_supported: ['S256'],
-    token_endpoint_auth_methods_supported: ['none'],
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
     scopes_supported: [SCOPE],
   };
 }
@@ -413,15 +497,15 @@ function redirectAllowed(uri) {
     return false;
   }
   if (u.hash) return false;
-  if (u.protocol === 'https:') return true;
+  if (u.protocol === "https:") return true;
   return (
-    u.protocol === 'http:' &&
-    (u.hostname === 'localhost' || u.hostname === '127.0.0.1')
+    u.protocol === "http:" &&
+    (u.hostname === "localhost" || u.hostname === "127.0.0.1")
   );
 }
 
 async function register(request, env) {
-  if (request.method !== 'POST') return plain(405, 'POST only');
+  if (request.method !== "POST") return plain(405, "POST only");
   const body = await readJson(request, 20000);
   if (
     !body ||
@@ -431,8 +515,8 @@ async function register(request, env) {
   ) {
     return json(
       {
-        error: 'invalid_redirect_uri',
-        error_description: 'Send 1 to 5 redirect_uris.',
+        error: "invalid_redirect_uri",
+        error_description: "Send 1 to 5 redirect_uris.",
       },
       400,
     );
@@ -441,29 +525,29 @@ async function register(request, env) {
   if (!uris.every(redirectAllowed))
     return json(
       {
-        error: 'invalid_redirect_uri',
+        error: "invalid_redirect_uri",
         error_description:
-          'Redirect URIs must use https (or http on localhost).',
+          "Redirect URIs must use https (or http on localhost).",
       },
       400,
     );
   const count = await env.DB.prepare(
-    'SELECT COUNT(*) AS n FROM clients',
+    "SELECT COUNT(*) AS n FROM clients",
   ).first();
   if (count && count.n >= MAX_CLIENTS)
     return json(
       {
-        error: 'invalid_client_metadata',
+        error: "invalid_client_metadata",
         error_description:
-          'Too many registered apps. Remove AI access in Flow State and connect again.',
+          "Too many registered apps. Remove AI access in Flow State and connect again.",
       },
       400,
     );
-  const id = 'c_' + randomToken(16);
-  const name = String(body.client_name || 'AI app').slice(0, 80);
+  const id = "c_" + randomToken(16);
+  const name = String(body.client_name || "AI app").slice(0, 80);
   const now = Date.now();
   await env.DB.prepare(
-    'INSERT INTO clients (id, name, redirect_uris, created_at) VALUES (?1, ?2, ?3, ?4)',
+    "INSERT INTO clients (id, name, redirect_uris, created_at) VALUES (?1, ?2, ?3, ?4)",
   )
     .bind(id, name, JSON.stringify(uris), now)
     .run();
@@ -473,9 +557,9 @@ async function register(request, env) {
       client_id_issued_at: Math.floor(now / 1000),
       client_name: name,
       redirect_uris: uris,
-      token_endpoint_auth_method: 'none',
-      grant_types: ['authorization_code', 'refresh_token'],
-      response_types: ['code'],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
     },
     201,
   );
@@ -483,60 +567,60 @@ async function register(request, env) {
 
 async function authorize(request, env, url) {
   const p =
-    request.method === 'POST'
+    request.method === "POST"
       ? Object.fromEntries(await request.formData())
       : Object.fromEntries(url.searchParams);
   const client = p.client_id
-    ? await env.DB.prepare('SELECT * FROM clients WHERE id = ?1')
+    ? await env.DB.prepare("SELECT * FROM clients WHERE id = ?1")
         .bind(String(p.client_id))
         .first()
     : null;
   if (!client)
     return page(
-      'Unknown app',
+      "Unknown app",
       "<p>This app isn't registered with your Flow State mailbox. Remove the connector and add it again.</p>",
       400,
     );
   const uris = JSON.parse(client.redirect_uris);
   if (!uris.includes(p.redirect_uri))
     return page(
-      'Wrong return address',
+      "Wrong return address",
       "<p>The app's return address doesn't match what it registered. Nothing was approved.</p>",
       400,
     );
   const back = (params) => {
     const u = new URL(p.redirect_uri);
     for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
-    if (p.state) u.searchParams.set('state', p.state);
+    if (p.state) u.searchParams.set("state", p.state);
     return Response.redirect(u.toString(), 302);
   };
-  if (p.response_type !== 'code')
-    return back({ error: 'unsupported_response_type' });
+  if (p.response_type !== "code")
+    return back({ error: "unsupported_response_type" });
   if (
-    p.code_challenge_method !== 'S256' ||
-    !/^[A-Za-z0-9_-]{43,128}$/.test(p.code_challenge || '')
+    p.code_challenge_method !== "S256" ||
+    !/^[A-Za-z0-9_-]{43,128}$/.test(p.code_challenge || "")
   )
     return back({
-      error: 'invalid_request',
-      error_description: 'PKCE with S256 is required',
+      error: "invalid_request",
+      error_description: "PKCE with S256 is required",
     });
   if (
     p.resource &&
     p.resource !== `${url.origin}/mcp` &&
     p.resource !== url.origin
   )
-    return back({ error: 'invalid_target' });
+    return back({ error: "invalid_target" });
 
-  if (request.method === 'GET') return approvalForm(client, p, '');
-  if (p.decision === 'deny') return back({ error: 'access_denied' });
+  if (request.method === "GET") return approvalForm(client, p, "");
+  if (p.decision === "deny") return back({ error: "access_denied" });
   const result = await checkOwnerCode(env, request, p.owner_code);
-  if (result === 'locked')
+  if (result === "locked")
     return approvalForm(
       client,
       p,
-      'Too many wrong codes. Wait 15 minutes, then try again.',
+      "Too many wrong codes. Wait 15 minutes, then try again.",
     );
-  if (result === 'wrong')
+  if (result === "wrong")
     return approvalForm(
       client,
       p,
@@ -544,7 +628,7 @@ async function authorize(request, env, url) {
     );
   const code = randomToken(32);
   await env.DB.prepare(
-    'INSERT INTO auth_codes (hash, client_id, redirect_uri, challenge, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)',
+    "INSERT INTO auth_codes (hash, client_id, redirect_uri, challenge, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
   )
     .bind(
       await sha256(code),
@@ -560,22 +644,22 @@ async function authorize(request, env, url) {
 function approvalForm(client, p, error) {
   const host = new URL(p.redirect_uri).host;
   const keep = [
-    'client_id',
-    'redirect_uri',
-    'response_type',
-    'code_challenge',
-    'code_challenge_method',
-    'state',
-    'scope',
-    'resource',
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "code_challenge",
+    "code_challenge_method",
+    "state",
+    "scope",
+    "resource",
   ]
     .filter((k) => p[k])
     .map((k) => `<input type="hidden" name="${k}" value="${esc(p[k])}">`)
-    .join('');
+    .join("");
   return page(
-    'Connect an AI app to Flow State',
+    "Connect an AI app to Flow State",
     `<p><b>${esc(client.name)}</b> (returns to ${esc(host)}) wants to read your coffee inventory and send brew and bean proposals to your Flow State mailbox. It can't change the app: you still confirm each one in Flow State.</p>
-${error ? `<p class="err">${esc(error)}</p>` : ''}
+${error ? `<p class="err">${esc(error)}</p>` : ""}
 <form method="post">${keep}
 <label>Owner code<br><input name="owner_code" type="password" autocomplete="current-password" required></label>
 <p><button name="decision" value="allow">Allow</button> <button name="decision" value="deny" class="secondary">Deny</button></p>
@@ -585,42 +669,42 @@ ${error ? `<p class="err">${esc(error)}</p>` : ''}
 }
 
 async function token(request, env) {
-  if (request.method !== 'POST') return plain(405, 'POST only');
-  const type = request.headers.get('Content-Type') || '';
-  const p = type.includes('application/json')
+  if (request.method !== "POST") return plain(405, "POST only");
+  const type = request.headers.get("Content-Type") || "";
+  const p = type.includes("application/json")
     ? (await readJson(request, 20000)) || {}
     : Object.fromEntries(await request.formData());
   const fail = (error, description) =>
     json({ error, error_description: description }, 400);
-  if (p.grant_type === 'authorization_code') {
-    const row = await env.DB.prepare('SELECT * FROM auth_codes WHERE hash = ?1')
-      .bind(await sha256(String(p.code || '')))
+  if (p.grant_type === "authorization_code") {
+    const row = await env.DB.prepare("SELECT * FROM auth_codes WHERE hash = ?1")
+      .bind(await sha256(String(p.code || "")))
       .first();
     if (row)
-      await env.DB.prepare('DELETE FROM auth_codes WHERE hash = ?1')
+      await env.DB.prepare("DELETE FROM auth_codes WHERE hash = ?1")
         .bind(row.hash)
         .run(); // single use
     if (!row || row.expires_at < Date.now())
-      return fail('invalid_grant', 'The code is unknown, used or expired.');
+      return fail("invalid_grant", "The code is unknown, used or expired.");
     if (row.client_id !== p.client_id || row.redirect_uri !== p.redirect_uri)
-      return fail('invalid_grant', 'The code was issued to a different app.');
-    const verifier = String(p.code_verifier || '');
+      return fail("invalid_grant", "The code was issued to a different app.");
+    const verifier = String(p.code_verifier || "");
     if (
       !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) ||
       (await sha256(verifier)) !== row.challenge
     )
-      return fail('invalid_grant', 'PKCE check failed.');
+      return fail("invalid_grant", "PKCE check failed.");
     return json(await issueTokens(env, row.client_id), 200);
   }
-  if (p.grant_type === 'refresh_token') {
-    const hash = await sha256(String(p.refresh_token || ''));
+  if (p.grant_type === "refresh_token") {
+    const hash = await sha256(String(p.refresh_token || ""));
     const row = await env.DB.prepare(
       "SELECT * FROM tokens WHERE hash = ?1 AND kind = 'refresh'",
     )
       .bind(hash)
       .first();
     if (row)
-      await env.DB.prepare('DELETE FROM tokens WHERE hash = ?1')
+      await env.DB.prepare("DELETE FROM tokens WHERE hash = ?1")
         .bind(hash)
         .run(); // rotate
     if (
@@ -628,12 +712,12 @@ async function token(request, env) {
       row.expires_at < Date.now() ||
       (p.client_id && p.client_id !== row.client_id)
     )
-      return fail('invalid_grant', 'Sign in again.');
+      return fail("invalid_grant", "Sign in again.");
     return json(await issueTokens(env, row.client_id), 200);
   }
   return fail(
-    'unsupported_grant_type',
-    'Use authorization_code or refresh_token.',
+    "unsupported_grant_type",
+    "Use authorization_code or refresh_token.",
   );
 }
 
@@ -651,7 +735,7 @@ async function issueTokens(env, clientId) {
   ]);
   return {
     access_token: access,
-    token_type: 'Bearer',
+    token_type: "Bearer",
     expires_in: ACCESS_TTL_MS / 1000,
     refresh_token: refresh,
     scope: SCOPE,
@@ -660,7 +744,7 @@ async function issueTokens(env, clientId) {
 
 function bearer(request) {
   const m = /^Bearer\s+([A-Za-z0-9_-]{20,200})$/.exec(
-    request.headers.get('Authorization') || '',
+    request.headers.get("Authorization") || "",
   );
   return m ? m[1] : null;
 }
@@ -683,30 +767,30 @@ async function handleMcp(request, env, url) {
   if (!client) {
     return new Response(
       JSON.stringify({
-        error: 'invalid_token',
-        error_description: 'Sign in to the Flow State mailbox.',
+        error: "invalid_token",
+        error_description: "Sign in to the Flow State mailbox.",
       }),
       {
         status: 401,
         headers: {
-          'Content-Type': 'application/json',
-          'WWW-Authenticate': `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp"`,
+          "Content-Type": "application/json",
+          "WWW-Authenticate": `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp"`,
         },
       },
     );
   }
-  if (request.method !== 'POST')
-    return new Response('This MCP server takes POST only.', {
+  if (request.method !== "POST")
+    return new Response("This MCP server takes POST only.", {
       status: 405,
-      headers: { Allow: 'POST' },
+      headers: { Allow: "POST" },
     });
   const raw = await request.text();
   if (raw.length > 300000)
     return json(
       {
-        jsonrpc: '2.0',
+        jsonrpc: "2.0",
         id: null,
-        error: { code: -32600, message: 'Request too large' },
+        error: { code: -32600, message: "Request too large" },
       },
       413,
     );
@@ -716,9 +800,9 @@ async function handleMcp(request, env, url) {
   } catch {
     return json(
       {
-        jsonrpc: '2.0',
+        jsonrpc: "2.0",
         id: null,
-        error: { code: -32700, message: 'Parse error: the body must be JSON.' },
+        error: { code: -32700, message: "Parse error: the body must be JSON." },
       },
       400,
     );
@@ -736,51 +820,51 @@ async function handleMcp(request, env, url) {
     if (reply) replies.push(reply);
   }
   const headers = {};
-  if (ctx.newSession) headers['Mcp-Session-Id'] = ctx.newSession;
+  if (ctx.newSession) headers["Mcp-Session-Id"] = ctx.newSession;
   if (replies.length === 0) return new Response(null, { status: 202, headers });
   return json(Array.isArray(body) ? replies : replies[0], 200, headers);
 }
 
 function appName(text) {
-  if (/claude|anthropic/i.test(text)) return 'Claude';
-  if (/openai|chatgpt/i.test(text)) return 'ChatGPT';
-  if (/gemini|google/i.test(text)) return 'Gemini';
-  return '';
+  if (/claude|anthropic/i.test(text)) return "Claude";
+  if (/openai|chatgpt/i.test(text)) return "ChatGPT";
+  if (/gemini|google/i.test(text)) return "Gemini";
+  return "";
 }
 
 async function handleRpc(msg, ctx) {
-  if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
     return {
-      jsonrpc: '2.0',
+      jsonrpc: "2.0",
       id: msg && msg.id !== undefined ? msg.id : null,
-      error: { code: -32600, message: 'Invalid JSON-RPC 2.0 message.' },
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 message." },
     };
   }
-  if (typeof msg.method !== 'string') return null;
+  if (typeof msg.method !== "string") return null;
   if (msg.id === undefined || msg.id === null) return null;
   const id = msg.id;
   const params = msg.params || {};
   try {
     switch (msg.method) {
-      case 'initialize': {
+      case "initialize": {
         const asked = params.protocolVersion;
         const sid = crypto.randomUUID();
         await ctx.env.DB.prepare(
-          'INSERT INTO sessions (id, client, created_at) VALUES (?1, ?2, ?3)',
+          "INSERT INTO sessions (id, client, created_at) VALUES (?1, ?2, ?3)",
         )
           .bind(sid, ctx.client, Date.now())
           .run();
         ctx.newSession = sid;
         return {
-          jsonrpc: '2.0',
+          jsonrpc: "2.0",
           id,
           result: {
             protocolVersion: PROTOCOL_VERSIONS.includes(asked)
               ? asked
-              : '2025-06-18',
+              : "2025-06-18",
             capabilities: { tools: { listChanged: false } },
             serverInfo: {
-              name: 'flowstate-mailbox',
+              name: "flowstate-mailbox",
               title: NAME,
               version: VERSION,
             },
@@ -788,38 +872,38 @@ async function handleRpc(msg, ctx) {
           },
         };
       }
-      case 'ping':
-      case 'logging/setLevel':
-        return { jsonrpc: '2.0', id, result: {} };
-      case 'tools/list':
-        return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
-      case 'tools/call':
-        return { jsonrpc: '2.0', id, result: await callTool(params, ctx) };
-      case 'resources/list':
-        return { jsonrpc: '2.0', id, result: { resources: [] } };
-      case 'resources/templates/list':
-        return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } };
-      case 'prompts/list':
-        return { jsonrpc: '2.0', id, result: { prompts: [] } };
+      case "ping":
+      case "logging/setLevel":
+        return { jsonrpc: "2.0", id, result: {} };
+      case "tools/list":
+        return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+      case "tools/call":
+        return { jsonrpc: "2.0", id, result: await callTool(params, ctx) };
+      case "resources/list":
+        return { jsonrpc: "2.0", id, result: { resources: [] } };
+      case "resources/templates/list":
+        return { jsonrpc: "2.0", id, result: { resourceTemplates: [] } };
+      case "prompts/list":
+        return { jsonrpc: "2.0", id, result: { prompts: [] } };
       default:
         return {
-          jsonrpc: '2.0',
+          jsonrpc: "2.0",
           id,
-          error: { code: -32601, message: 'Method not found: ' + msg.method },
+          error: { code: -32601, message: "Method not found: " + msg.method },
         };
     }
   } catch (err) {
     if (err && err.rpcCode)
       return {
-        jsonrpc: '2.0',
+        jsonrpc: "2.0",
         id,
         error: { code: err.rpcCode, message: err.message },
       };
-    console.log('rpc error', err && err.stack ? err.stack : String(err));
+    console.log("rpc error", err && err.stack ? err.stack : String(err));
     return {
-      jsonrpc: '2.0',
+      jsonrpc: "2.0",
       id,
-      error: { code: -32603, message: 'Internal error. Nothing was saved.' },
+      error: { code: -32603, message: "Internal error. Nothing was saved." },
     };
   }
 }
@@ -829,25 +913,25 @@ class ToolProblem extends Error {}
 async function callTool(params, ctx) {
   const tool = TOOLS.find((t) => t.name === params.name);
   if (!tool) {
-    const err = new Error('Unknown tool: ' + params.name);
+    const err = new Error("Unknown tool: " + params.name);
     err.rpcCode = -32602;
     throw err;
   }
   const args =
-    params.arguments && typeof params.arguments === 'object'
+    params.arguments && typeof params.arguments === "object"
       ? params.arguments
       : {};
   try {
-    const problems = validate(tool.inputSchema, args, '');
+    const problems = validate(tool.inputSchema, args, "");
     if (problems.length) throw new ToolProblem(formatProblems(problems));
     const out = await TOOL_HANDLERS[tool.name](args, ctx);
     return {
-      content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
+      content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
       structuredContent: out,
     };
   } catch (err) {
     if (!(err instanceof ToolProblem)) throw err;
-    return { content: [{ type: 'text', text: err.message }], isError: true };
+    return { content: [{ type: "text", text: err.message }], isError: true };
   }
 }
 
@@ -856,7 +940,7 @@ async function callTool(params, ctx) {
 const TOOL_HANDLERS = {
   async get_coffee_context(args, ctx) {
     const row = await ctx.env.DB.prepare(
-      'SELECT body, updated_at FROM context WHERE id = 1',
+      "SELECT body, updated_at FROM context WHERE id = 1",
     ).first();
     if (!row)
       throw new ToolProblem(
@@ -868,7 +952,7 @@ const TOOL_HANDLERS = {
     if (args.bean_name) {
       const needle = args.bean_name.trim().toLowerCase();
       brews = brews.filter((b) =>
-        String(b.bean || '')
+        String(b.bean || "")
           .toLowerCase()
           .includes(needle),
       );
@@ -883,12 +967,12 @@ const TOOL_HANDLERS = {
 
   async propose_brew(args, ctx) {
     const envelope = brewEnvelope(args.brew, args.bean);
-    envelope.imported.sourceName = ctx.client || 'AI';
+    envelope.imported.sourceName = ctx.client || "AI";
     envelope.imported.params.ref = args.idempotency_key; // lets the app spot a proposal already imported by tapping its link
     const summary = brewSummary(args.brew);
     return await saveProposal(
       ctx,
-      'brew',
+      "brew",
       args.idempotency_key,
       summary,
       envelope,
@@ -897,50 +981,134 @@ const TOOL_HANDLERS = {
 
   async propose_bean(args, ctx) {
     const bean = handoffBean(args.bean);
+    if (args.recipe) {
+      const text = recipeText(args.recipe);
+      bean.note = bean.note ? `${bean.note}\n\n${text}` : text;
+    }
     if (Object.keys(bean).length < 2)
       throw new ToolProblem(
-        'Not saved. Give at least one detail besides the name (roaster, origin, process...), so Flow State can create the bean.',
+        "Not saved. Give at least one detail besides the name (roaster, origin, process...), so Flow State can create the bean.",
       );
     // The handoff decoder requires a brew block; for a bean-only proposal the app reads only the bean.
     const envelope = {
       v: 1,
-      app: { name: 'Flow State mailbox', version: VERSION },
+      app: { name: "Flow State mailbox", version: VERSION },
       brew: {
         date: new Date().toISOString(),
-        waterIn: { value: 0, unit: 'ml' },
-        beverageOut: { value: 0, unit: 'g' },
+        waterIn: { value: 0, unit: "ml" },
+        beverageOut: { value: 0, unit: "g" },
         brewTime: 0,
-        preparationMethod: ' ',
+        preparationMethod: " ",
       },
       bean,
       imported: {
-        source: 'flowstate-mailbox',
-        sourceName: ctx.client || 'AI',
+        source: "flowstate-mailbox",
+        sourceName: ctx.client || "AI",
         schema: 1,
-        params: { kind: 'bean', ref: args.idempotency_key },
+        params: { kind: "bean", ref: args.idempotency_key },
       },
     };
     const summary = [args.bean.name, args.bean.roaster]
       .filter(Boolean)
-      .join(' · ');
+      .join(" · ");
     return await saveProposal(
       ctx,
-      'bean',
+      "bean",
       args.idempotency_key,
       summary,
       envelope,
     );
   },
 
+  async search_brews(args, ctx) {
+    const row = await ctx.env.DB.prepare(
+      "SELECT body, updated_at FROM context WHERE id = 1",
+    ).first();
+    if (!row)
+      throw new ToolProblem(
+        "Flow State hasn't uploaded its brews yet. Ask the owner to open Flow State > AI mailbox and pair the phone.",
+      );
+    const body = JSON.parse(row.body);
+    const all = Array.isArray(body.brews) ? body.brews : [];
+    const has = (v, needle) =>
+      !needle ||
+      String(v || "")
+        .toLowerCase()
+        .includes(needle.trim().toLowerCase());
+    const day = (b) => String(b.date || "").slice(0, 10);
+    let similar = null;
+    if (args.coffee) {
+      const beans = [
+        ...(Array.isArray(body.beans) ? body.beans : []),
+        ...(Array.isArray(body.past_beans) ? body.past_beans : []),
+      ];
+      const facts = (x) =>
+        [
+          x.roaster,
+          x.roast,
+          x.aromatics,
+          ...(x.origins || []).flatMap((o) => [
+            o.country,
+            o.region,
+            o.farm,
+            o.variety,
+            o.processing,
+          ]),
+        ].join(" ");
+      similar = new Set(
+        beans.filter((x) => has(facts(x), args.coffee)).map((x) => x.name),
+      );
+    }
+    let found = all.filter(
+      (b) =>
+        has(b.bean, args.bean) &&
+        (!similar || similar.has(b.bean)) &&
+        has(b.method, args.method) &&
+        has(b.grinder, args.grinder) &&
+        has(b.note, args.text) &&
+        (args.min_rating === undefined ||
+          (typeof b.rating === "number" && b.rating >= args.min_rating)) &&
+        (!args.since || day(b) >= args.since) &&
+        (!args.until || day(b) <= args.until),
+    );
+    const time = (b) => Date.parse(b.date || "") || 0;
+    const sort = args.sort || "newest";
+    found.sort((a, b) =>
+      sort === "oldest"
+        ? time(a) - time(b)
+        : sort === "rating"
+          ? (b.rating || 0) - (a.rating || 0) || time(b) - time(a)
+          : time(b) - time(a),
+    );
+    const rated = found.filter(
+      (b) => typeof b.rating === "number" && b.rating > 0,
+    );
+    const limit = args.limit || 20;
+    return {
+      uploaded_at: new Date(row.updated_at).toISOString(),
+      rating_scale: body.rating_scale,
+      history_size: all.length,
+      matches: found.length,
+      rated_matches: rated.length,
+      average_rating: rated.length
+        ? Math.round(
+            (rated.reduce((s, b) => s + b.rating, 0) / rated.length) * 10,
+          ) / 10
+        : null,
+      note: "Grind settings only compare within the same grinder. A high rating on one brew is weak evidence; look for repeats.",
+      brews: found.slice(0, limit),
+    };
+  },
+
   async get_proposal_status(args, ctx) {
     const row = await ctx.env.DB.prepare(
-      'SELECT * FROM proposals WHERE id = ?1',
+      "SELECT * FROM proposals WHERE id = ?1",
     )
       .bind(args.proposal_id.trim().toUpperCase())
       .first();
     if (!row)
       throw new ToolProblem(
-        'No proposal with that ID. Proposals are kept for 30 days.',
+        "No proposal with that ID. Proposals are kept for 30 days.",
       );
     return {
       proposal_id: row.id,
@@ -957,14 +1125,14 @@ const TOOL_HANDLERS = {
 
 async function saveProposal(ctx, kind, idemKey, summary, envelope) {
   const existing = await ctx.env.DB.prepare(
-    'SELECT * FROM proposals WHERE idem_key = ?1',
+    "SELECT * FROM proposals WHERE idem_key = ?1",
   )
     .bind(idemKey)
     .first();
   if (existing) {
     if (existing.kind !== kind)
       throw new ToolProblem(
-        'That idempotency_key was already used for a different proposal. Use a new one.',
+        "That idempotency_key was already used for a different proposal. Use a new one.",
       );
     return proposalReply(
       existing.id,
@@ -975,13 +1143,13 @@ async function saveProposal(ctx, kind, idemKey, summary, envelope) {
     );
   }
   const recent = await ctx.env.DB.prepare(
-    'SELECT COUNT(*) AS n FROM proposals WHERE created_at > ?1',
+    "SELECT COUNT(*) AS n FROM proposals WHERE created_at > ?1",
   )
     .bind(Date.now() - 3600000)
     .first();
   if (recent && recent.n >= MAX_PROPOSALS_PER_HOUR)
     throw new ToolProblem(
-      'Too many proposals in the last hour. Try again later.',
+      "Too many proposals in the last hour. Try again later.",
     );
   const payload = await encodeHandoff(envelope);
   const id = randomCode(6);
@@ -994,11 +1162,11 @@ async function saveProposal(ctx, kind, idemKey, summary, envelope) {
       idemKey,
       summary.slice(0, 300),
       payload,
-      ctx.client || 'AI',
+      ctx.client || "AI",
       Date.now(),
     )
     .run();
-  return proposalReply(id, 'ready', summary, payload, false);
+  return proposalReply(id, "ready", summary, payload, false);
 }
 
 function proposalReply(id, status, summary, payload, duplicate) {
@@ -1007,7 +1175,7 @@ function proposalReply(id, status, summary, payload, duplicate) {
     status,
     summary,
     duplicate,
-    next: 'Waiting in Flow State. The owner opens the app, reviews it and confirms. Nothing is saved before that.',
+    next: "Waiting in Flow State. The owner opens the app, reviews it and confirms. Nothing is saved before that.",
     tap_link: handoffLink(payload),
   };
 }
@@ -1021,21 +1189,21 @@ function brewSummary(b) {
     b.temperature_c !== undefined ? `${b.temperature_c} °C` : null,
     b.grinder && b.grind_size ? `${b.grinder} @ ${b.grind_size}` : null,
   ];
-  return parts.filter(Boolean).join(' · ');
+  return parts.filter(Boolean).join(" · ");
 }
 
 function brewEnvelope(b, beanDetails) {
   const brew = {
     date: b.date ? new Date(b.date).toISOString() : new Date().toISOString(),
-    waterIn: { value: b.water_ml, unit: 'ml' },
-    beverageOut: { value: b.beverage_g ?? 0, unit: 'g' },
+    waterIn: { value: b.water_ml, unit: "ml" },
+    beverageOut: { value: b.beverage_g ?? 0, unit: "g" },
     brewTime: b.brew_time_s,
     preparationMethod: b.method.trim(),
   };
   if (Number.isNaN(new Date(brew.date).getTime()))
     throw new ToolProblem("brew.date isn't a real date.");
   if (b.dose_g !== undefined) {
-    brew.doseIn = { value: b.dose_g, unit: 'g' };
+    brew.doseIn = { value: b.dose_g, unit: "g" };
     if (b.dose_g > 0)
       brew.ratio = Math.round((b.water_ml / b.dose_g) * 10) / 10;
   }
@@ -1050,17 +1218,17 @@ function brewEnvelope(b, beanDetails) {
   const notes = [];
   if (b.note) notes.push(b.note.trim());
   if (Array.isArray(b.pours) && b.pours.length)
-    notes.push('Pours: ' + b.pours.map(pourText).join('; '));
-  if (notes.length) brew.note = notes.join('\n\n');
+    notes.push("Pours: " + b.pours.map(pourText).join("; "));
+  if (notes.length) brew.note = notes.join("\n\n");
   const envelope = {
     v: 1,
-    app: { name: 'Flow State mailbox', version: VERSION },
+    app: { name: "Flow State mailbox", version: VERSION },
     brew,
     imported: {
-      source: 'flowstate-mailbox',
-      sourceName: 'AI',
+      source: "flowstate-mailbox",
+      sourceName: "AI",
       schema: 1,
-      params: { kind: 'brew' },
+      params: { kind: "brew" },
     },
   };
   const beanName = (beanDetails && beanDetails.name) || b.bean_name;
@@ -1074,32 +1242,68 @@ function brewEnvelope(b, beanDetails) {
 function pourText(p) {
   const at =
     p.start_s !== undefined
-      ? `${Math.floor(p.start_s / 60)}:${String(Math.round(p.start_s % 60)).padStart(2, '0')} `
-      : '';
-  return `${at}${p.water_g} g${p.note ? ` (${p.note.trim()})` : ''}`;
+      ? `${Math.floor(p.start_s / 60)}:${String(Math.round(p.start_s % 60)).padStart(2, "0")} `
+      : "";
+  return `${at}${p.water_g} g${p.note ? ` (${p.note.trim()})` : ""}`;
+}
+
+// Human-readable, so it reads well in the bean's note in the app and in later chats.
+function recipeText(r) {
+  const head = [
+    `Recommended recipe (${new Date().toISOString().slice(0, 10)}):`,
+    r.method,
+    `${r.dose_g} g : ${r.water_ml} g`,
+    r.dose_g > 0 ? `(1:${(r.water_ml / r.dose_g).toFixed(1)})` : "",
+    r.temperature_c !== undefined ? `${r.temperature_c} °C` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const lines = [head];
+  if (r.grinder || r.grind_size)
+    lines.push(
+      `Grind: ${[r.grinder, r.grind_size].filter(Boolean).join(" @ ")}`,
+    );
+  if (r.bloom_time_s !== undefined) lines.push(`Bloom: ${r.bloom_time_s} s`);
+  if (r.pours && r.pours.length)
+    lines.push(
+      "Pours: " +
+        r.pours
+          .map(
+            (p) =>
+              `${p.start_s !== undefined ? `${p.start_s}s ` : ""}${p.water_g} g${p.note ? ` (${p.note})` : ""}`,
+          )
+          .join(", "),
+    );
+  if (r.target_brew_time_s !== undefined)
+    lines.push(
+      `Target time: ${Math.floor(r.target_brew_time_s / 60)}:${String(r.target_brew_time_s % 60).padStart(2, "0")}`,
+    );
+  if (r.why) lines.push(`Why: ${r.why}`);
+  if (r.confidence) lines.push(`Confidence: ${r.confidence}`);
+  return lines.join("\n");
 }
 
 function handoffBean(x) {
   const map = {
-    name: 'name',
-    roaster: 'roaster',
-    roasting_date: 'roastingDate',
-    origin: 'origin',
-    region: 'region',
-    farm: 'farm',
-    farmer: 'farmer',
-    elevation: 'elevation',
-    process: 'process',
-    variety: 'variety',
-    aromatics: 'aromatics',
-    note: 'note',
-    decaffeinated: 'decaffeinated',
+    name: "name",
+    roaster: "roaster",
+    roasting_date: "roastingDate",
+    origin: "origin",
+    region: "region",
+    farm: "farm",
+    farmer: "farmer",
+    elevation: "elevation",
+    process: "process",
+    variety: "variety",
+    aromatics: "aromatics",
+    note: "note",
+    decaffeinated: "decaffeinated",
   };
   const out = {};
   for (const [k, v] of Object.entries(map)) {
     if (x[k] === undefined || x[k] === null) continue;
-    if (typeof x[k] === 'string' && !x[k].trim()) continue;
-    out[v] = typeof x[k] === 'string' ? x[k].trim() : x[k];
+    if (typeof x[k] === "string" && !x[k].trim()) continue;
+    out[v] = typeof x[k] === "string" ? x[k].trim() : x[k];
   }
   return out;
 }
@@ -1108,7 +1312,7 @@ function handoffBean(x) {
 async function encodeHandoff(envelope) {
   const bytes = new TextEncoder().encode(JSON.stringify(envelope));
   const gz = await new Response(
-    new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip')),
+    new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip")),
   ).arrayBuffer();
   return b64url(new Uint8Array(gz));
 }
@@ -1117,30 +1321,30 @@ function handoffLink(payload) {
   const params = [`len=${payload.length}`];
   for (let i = 0, n = 0; i < payload.length; i += LINK_CHUNK, n++)
     params.push(`shareBrew${n}=${payload.slice(i, i + LINK_CHUNK)}`);
-  return `flowstate://ADD_BREW?${params.join('&')}`;
+  return `flowstate://ADD_BREW?${params.join("&")}`;
 }
 
 // ---------------------------------------------------------------- app API
 
 async function handleApp(request, env, parts) {
   const [first, second, third] = parts;
-  if (first === 'pair') {
-    if (request.method !== 'POST') return plain(405, 'POST only');
+  if (first === "pair") {
+    if (request.method !== "POST") return plain(405, "POST only");
     const body = (await readJson(request, 5000)) || {};
     const result = await checkOwnerCode(env, request, body.owner_code);
-    if (result === 'locked')
-      return json({ error: 'Too many wrong codes. Wait 15 minutes.' }, 429);
-    if (result === 'wrong')
+    if (result === "locked")
+      return json({ error: "Too many wrong codes. Wait 15 minutes." }, 429);
+    if (result === "wrong")
       return json({ error: "That owner code isn't right." }, 401);
     const tokenValue = randomToken(32);
-    const id = 'd_' + randomToken(8);
+    const id = "d_" + randomToken(8);
     await env.DB.prepare(
-      'INSERT INTO devices (id, token_hash, name, created_at) VALUES (?1, ?2, ?3, ?4)',
+      "INSERT INTO devices (id, token_hash, name, created_at) VALUES (?1, ?2, ?3, ?4)",
     )
       .bind(
         id,
         await sha256(tokenValue),
-        String(body.device_name || 'Flow State').slice(0, 60),
+        String(body.device_name || "Flow State").slice(0, 60),
         Date.now(),
       )
       .run();
@@ -1149,7 +1353,7 @@ async function handleApp(request, env, parts) {
 
   const t = bearer(request);
   const device = t
-    ? await env.DB.prepare('SELECT id FROM devices WHERE token_hash = ?1')
+    ? await env.DB.prepare("SELECT id FROM devices WHERE token_hash = ?1")
         .bind(await sha256(t))
         .first()
     : null;
@@ -1160,32 +1364,32 @@ async function handleApp(request, env, parts) {
       },
       401,
     );
-  await env.DB.prepare('UPDATE devices SET last_seen = ?1 WHERE id = ?2')
+  await env.DB.prepare("UPDATE devices SET last_seen = ?1 WHERE id = ?2")
     .bind(Date.now(), device.id)
     .run();
   await cleanup(env);
 
-  if (first === 'context' && !second && request.method === 'PUT') {
+  if (first === "context" && !second && request.method === "PUT") {
     const raw = await request.text();
     if (raw.length > MAX_CONTEXT_BYTES)
-      return json({ error: 'Inventory snapshot is too large.' }, 413);
+      return json({ error: "Inventory snapshot is too large." }, 413);
     let body;
     try {
       body = JSON.parse(raw);
     } catch {
-      return json({ error: 'Send JSON.' }, 400);
+      return json({ error: "Send JSON." }, 400);
     }
-    if (!body || typeof body !== 'object' || Array.isArray(body))
-      return json({ error: 'Send a JSON object.' }, 400);
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      return json({ error: "Send a JSON object." }, 400);
     const now = Date.now();
     await env.DB.prepare(
-      'INSERT INTO context (id, body, updated_at) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at',
+      "INSERT INTO context (id, body, updated_at) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
     )
       .bind(raw, now)
       .run();
     return json({ ok: true, updated_at: now });
   }
-  if (first === 'inbox' && !second && request.method === 'GET') {
+  if (first === "inbox" && !second && request.method === "GET") {
     const { results } = await env.DB.prepare(
       "SELECT * FROM proposals WHERE status = 'ready' ORDER BY created_at ASC LIMIT 20",
     ).all();
@@ -1201,48 +1405,48 @@ async function handleApp(request, env, parts) {
       })),
     });
   }
-  if (first === 'proposals' && second && !third && request.method === 'POST')
+  if (first === "proposals" && second && !third && request.method === "POST")
     return await decide(request, env, second);
-  if (first === 'ai-access' && !second && request.method === 'DELETE') {
+  if (first === "ai-access" && !second && request.method === "DELETE") {
     await env.DB.batch(
       [
-        'DELETE FROM tokens',
-        'DELETE FROM auth_codes',
-        'DELETE FROM clients',
-        'DELETE FROM sessions',
+        "DELETE FROM tokens",
+        "DELETE FROM auth_codes",
+        "DELETE FROM clients",
+        "DELETE FROM sessions",
       ].map((s) => env.DB.prepare(s)),
     );
     return json({
       ok: true,
-      note: 'Every AI app is signed out. Add the connector again to reconnect.',
+      note: "Every AI app is signed out. Add the connector again to reconnect.",
     });
   }
-  if (first === 'device' && !second && request.method === 'DELETE') {
-    await env.DB.prepare('DELETE FROM devices WHERE id = ?1')
+  if (first === "device" && !second && request.method === "DELETE") {
+    await env.DB.prepare("DELETE FROM devices WHERE id = ?1")
       .bind(device.id)
       .run();
     return json({ ok: true });
   }
-  return json({ error: 'Not found' }, 404);
+  return json({ error: "Not found" }, 404);
 }
 
 async function decide(request, env, id) {
   const body = (await readJson(request, 2000)) || {};
   const next = body.status;
-  const allowed = { ready: ['applied', 'dismissed'] };
+  const allowed = { ready: ["applied", "dismissed"] };
   const row = await env.DB.prepare(
-    'SELECT id, status FROM proposals WHERE id = ?1',
+    "SELECT id, status FROM proposals WHERE id = ?1",
   )
     .bind(String(id).toUpperCase())
     .first();
-  if (!row) return json({ error: 'No proposal with that ID.' }, 404);
+  if (!row) return json({ error: "No proposal with that ID." }, 404);
   if (!(allowed[row.status] || []).includes(next))
     return json(
       { error: `Can't mark a ${row.status} proposal as ${next}.` },
       409,
     );
   await env.DB.prepare(
-    'UPDATE proposals SET status = ?1, decided_at = ?2 WHERE id = ?3',
+    "UPDATE proposals SET status = ?1, decided_at = ?2 WHERE id = ?3",
   )
     .bind(next, Date.now(), row.id)
     .run();
@@ -1252,12 +1456,12 @@ async function decide(request, env, id) {
 // ---------------------------------------------------------------- validation (subset of JSON Schema used by TOOLS)
 
 function validate(schema, value, path) {
-  const at = path || 'arguments';
+  const at = path || "arguments";
   if (value === null) return [`${at}: can't be null.`];
   const type = schema.type;
   const problems = [];
-  if (type === 'object') {
-    if (typeof value !== 'object' || Array.isArray(value))
+  if (type === "object") {
+    if (typeof value !== "object" || Array.isArray(value))
       return [`${at}: expected an object.`];
     for (const key of schema.required || [])
       if (value[key] === undefined)
@@ -1267,7 +1471,7 @@ function validate(schema, value, path) {
       if (!sub) {
         if (schema.additionalProperties === false)
           problems.push(
-            `${join(path, key)}: not a field here. Allowed fields: ${Object.keys(schema.properties || {}).join(', ') || 'none'}.`,
+            `${join(path, key)}: not a field here. Allowed fields: ${Object.keys(schema.properties || {}).join(", ") || "none"}.`,
           );
         continue;
       }
@@ -1276,7 +1480,7 @@ function validate(schema, value, path) {
     }
     return problems;
   }
-  if (type === 'array') {
+  if (type === "array") {
     if (!Array.isArray(value)) return [`${at}: expected a list.`];
     if (schema.maxItems !== undefined && value.length > schema.maxItems)
       problems.push(`${at}: at most ${schema.maxItems} items.`);
@@ -1287,8 +1491,8 @@ function validate(schema, value, path) {
       );
     return problems;
   }
-  if (type === 'string') {
-    if (typeof value !== 'string') return [`${at}: expected text.`];
+  if (type === "string") {
+    if (typeof value !== "string") return [`${at}: expected text.`];
     if (
       schema.minLength !== undefined &&
       value.trim().length < schema.minLength
@@ -1298,14 +1502,18 @@ function validate(schema, value, path) {
       problems.push(
         `${at}: at most ${schema.maxLength} characters (you sent ${value.length}).`,
       );
+    if (schema.enum && !schema.enum.includes(value))
+      problems.push(
+        `${at}: "${value}" isn't allowed. Use one of: ${schema.enum.join(", ")}.`,
+      );
     if (schema.pattern && !new RegExp(schema.pattern).test(value))
       problems.push(`${at}: "${value}" isn't in the expected format.`);
     return problems;
   }
-  if (type === 'number' || type === 'integer') {
-    if (typeof value !== 'number' || !Number.isFinite(value))
+  if (type === "number" || type === "integer") {
+    if (typeof value !== "number" || !Number.isFinite(value))
       return [`${at}: expected a number.`];
-    if (type === 'integer' && !Number.isInteger(value))
+    if (type === "integer" && !Number.isInteger(value))
       return [`${at}: expected a whole number.`];
     if (schema.minimum !== undefined && value < schema.minimum)
       problems.push(`${at}: at least ${schema.minimum}.`);
@@ -1313,8 +1521,8 @@ function validate(schema, value, path) {
       problems.push(`${at}: at most ${schema.maximum}.`);
     return problems;
   }
-  if (type === 'boolean')
-    return typeof value === 'boolean' ? [] : [`${at}: expected true or false.`];
+  if (type === "boolean")
+    return typeof value === "boolean" ? [] : [`${at}: expected true or false.`];
   return problems;
 }
 
@@ -1327,8 +1535,8 @@ function formatProblems(problems) {
   const more =
     problems.length > shown.length
       ? `\n(${problems.length - shown.length} more like these.)`
-      : '';
-  return `Not saved. Fix ${problems.length === 1 ? 'this' : 'these'} and call again:\n- ${shown.join('\n- ')}${more}`;
+      : "";
+  return `Not saved. Fix ${problems.length === 1 ? "this" : "these"} and call again:\n- ${shown.join("\n- ")}${more}`;
 }
 
 // ---------------------------------------------------------------- helpers
@@ -1347,9 +1555,9 @@ function plain(status, message) {
   return new Response(message, {
     status,
     headers: {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Robots-Tag': 'noindex',
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Robots-Tag": "noindex",
     },
   });
 }
@@ -1358,18 +1566,18 @@ function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-store',
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
       ...extra,
     },
   });
 }
 
 function esc(s) {
-  return String(s ?? '').replace(
+  return String(s ?? "").replace(
     /[&<>"']/g,
     (c) =>
-      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
         c
       ],
   );
@@ -1384,12 +1592,12 @@ button.secondary{background:transparent;color:inherit;border:1px solid #8888}.er
   return new Response(html, {
     status,
     headers: {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Robots-Tag': 'noindex',
-      'Content-Security-Policy':
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Robots-Tag": "noindex",
+      "Content-Security-Policy":
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'",
-      'Referrer-Policy': 'no-referrer',
+      "Referrer-Policy": "no-referrer",
     },
   });
 }
@@ -1398,10 +1606,10 @@ function statusPage(env, url) {
   const db = Boolean(env.DB);
   const owner = ownerCodeOk(env);
   const row = (ok, label, note) =>
-    `<li>${ok ? '✅' : '⬜'} ${esc(label)}${note ? `: ${esc(note)}` : ''}</li>`;
+    `<li>${ok ? "✅" : "⬜"} ${esc(label)}${note ? `: ${esc(note)}` : ""}</li>`;
   return page(
     NAME,
-    `<ul>${row(db, 'Database connected as DB')}${row(owner, 'OWNER_CODE secret set', owner ? '' : '12 or more characters')}</ul>
+    `<ul>${row(db, "Database connected as DB")}${row(owner, "OWNER_CODE secret set", owner ? "" : "12 or more characters")}</ul>
 <p>Connector address for Claude or ChatGPT: <code>${esc(url.origin)}/mcp</code></p>
 <p>Mailbox address for Flow State (Settings &gt; AI mailbox): <code>${esc(url.origin)}</code></p>`,
   );

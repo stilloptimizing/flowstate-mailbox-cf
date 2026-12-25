@@ -15,12 +15,13 @@ It is the ATLAS mailbox pattern (stilloptimizing/ATLAS `mailbox/`), with coffee 
 
 ## Tools
 
-| Tool                  | What it does                                                                                                                                                                           |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_coffee_context`  | Beans (not finished), grinders, brewers, water, recent brews with ratings, as last uploaded by the phone. Optional `bean_name` filter.                                                 |
-| `propose_brew`        | One brew: method, water, time required; dose, bean, grinder + setting, temperature, bloom, pours, rating, notes optional. Returns a proposal ID and a `flowstate://ADD_BREW` tap link. |
-| `propose_bean`        | A new bag: name plus roaster, origin, process, variety, roast date, tasting notes...                                                                                                   |
-| `get_proposal_status` | Whether you applied or dismissed it.                                                                                                                                                   |
+| Tool                  | What it does                                                                                                                                                                                                                                                                    |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_coffee_context`  | Beans (not finished), grinders, brewers, water, recent brews with ratings, as last uploaded by the phone. Optional `bean_name` filter.                                                                                                                                          |
+| `propose_brew`        | One brew: method, water, time required; dose, bean, grinder + setting, temperature, bloom, pours, rating, notes optional. Returns a proposal ID and a `flowstate://ADD_BREW` tap link.                                                                                          |
+| `propose_bean`        | A new bag: name plus roaster, origin, process, variety, roast date, tasting notes, and optionally the recommended starting recipe (saved in the bean's note).                                                                                                                   |
+| `search_brews`        | Read-only search over the whole uploaded brew history: bean, method, grinder, note text, similar coffees (roaster, origin, process, variety, including finished bags), minimum rating, date range; sort by rating, newest or oldest. Returns matches, count and average rating. |
+| `get_proposal_status` | Whether you applied or dismissed it.                                                                                                                                                                                                                                            |
 
 ## Phone flow
 
@@ -46,13 +47,20 @@ custom connector (Developer mode), sign in the same way.
 Without the button: `npx wrangler deploy` (creates the database), then
 `npx wrangler secret put OWNER_CODE`.
 
+## Updating the deployed Worker
+
+The Deploy button copied this repo to `flowstate-mailbox-cf` in the owner's GitHub and connected it to Workers
+Builds, so a push to that copy's `main` redeploys the Worker. Database tables are created by the Worker itself
+(`CREATE TABLE IF NOT EXISTS`), and Wrangler reuses the database it created on the first deploy, so code updates
+need no Cloudflare dashboard visit. Only a new secret or binding would; none is planned.
+
 ## Local checks (made-up data only)
 
 ```sh
 npm ci
 echo 'OWNER_CODE=local-owner-code-0123456789' > .dev.vars
 npx wrangler dev --local --port 8787 --ip 127.0.0.1   # terminal 1
-node test/mailbox-test.mjs                              # terminal 2: expect "35 checks passed, 0 failed"
+node test/mailbox-test.mjs                              # terminal 2: expect "45 checks passed, 0 failed"
 ```
 
 Run the test only against a local Worker. Delete `.wrangler/` to start from an empty database.
