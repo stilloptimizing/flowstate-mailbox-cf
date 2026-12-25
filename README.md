@@ -21,6 +21,9 @@ It is the ATLAS mailbox pattern (stilloptimizing/ATLAS `mailbox/`), with coffee 
 | `propose_brew`        | One brew: method, water, time required; dose, bean, grinder + setting, temperature, bloom, pours, rating, notes optional. Returns a proposal ID and a `flowstate://ADD_BREW` tap link.                                                                                          |
 | `propose_bean`        | A new bag: name plus roaster, origin, process, variety, roast date, tasting notes, and optionally the recommended starting recipe (saved in the bean's note).                                                                                                                   |
 | `search_brews`        | Read-only search over the whole uploaded brew history: bean, method, grinder, note text, similar coffees (roaster, origin, process, variety, including finished bags), minimum rating, date range; sort by rating, newest or oldest. Returns matches, count and average rating. |
+| `fix_cup`             | Read-only. Taste words (sour, bitter, thin...) in, ONE setting to change next out (grind, temperature or ratio), plus a comparison with the cup before it on the same bean, brewer and grinder. Doesn't repeat a change that was just rated worse.                              |
+| `plan_dial_in`        | Saves a 3 to 4 brew plan for one bag, each brew changing exactly one setting. Refuses plans that change two at once. Kept in the mailbox for 180 days; nothing changes in the app.                                                                                              |
+| `check_dial_in`       | Read-only. Matches logged brews to the plan by their settings: what's done, what's next, and which brew leads on the owner's ratings.                                                                                                                                           |
 | `get_proposal_status` | Whether you applied or dismissed it.                                                                                                                                                                                                                                            |
 
 ## Phone flow
@@ -60,7 +63,7 @@ need no Cloudflare dashboard visit. Only a new secret or binding would; none is 
 npm ci
 echo 'OWNER_CODE=local-owner-code-0123456789' > .dev.vars
 npx wrangler dev --local --port 8787 --ip 127.0.0.1   # terminal 1
-node test/mailbox-test.mjs                              # terminal 2: expect "45 checks passed, 0 failed"
+node test/mailbox-test.mjs                              # terminal 2: expect "72 checks passed, 0 failed"
 ```
 
 Run the test only against a local Worker. Delete `.wrangler/` to start from an empty database.
